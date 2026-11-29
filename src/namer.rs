@@ -79,6 +79,36 @@ pub struct Proposal {
 }
 
 impl Proposal {
+    /// Candidate file names, best first (the chosen one first).
+    pub fn options(&self, max_chars: usize) -> Vec<String> {
+        let mut idx: Vec<usize> = (0..self.ctx.candidates.len()).collect();
+        idx.sort_by(|&a, &b| {
+            let pa = self.ctx.candidate_p.get(a).copied().unwrap_or(0.0);
+            let pb = self.ctx.candidate_p.get(b).copied().unwrap_or(0.0);
+            pb.total_cmp(&pa)
+        });
+        let budget = max_chars.saturating_sub(if self.date.is_some() { 11 } else { 0 }).max(8);
+        let mut out = vec![self.file_name()];
+        for i in idx {
+            let body = sanitize(&self.ctx.candidates[i], budget);
+            if body.is_empty() {
+                continue;
+            }
+            let stem = match &self.date {
+                Some(d) if self.stem.starts_with(d.as_str()) => format!("{d}_{body}"),
+                _ => body,
+            };
+            let name = match &self.ext {
+                Some(e) => format!("{stem}.{e}"),
+                None => stem,
+            };
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
     pub fn file_name(&self) -> String {
         match &self.ext {
             Some(e) => format!("{}.{}", self.stem, e),

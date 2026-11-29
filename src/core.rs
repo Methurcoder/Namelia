@@ -53,6 +53,7 @@ impl Core {
         self.cfg.read().unwrap().clone()
     }
 
+    #[cfg_attr(not(feature = "tray"), allow(dead_code))]
     pub fn set_cfg(&self, c: Config) -> Result<()> {
         c.save()?;
         *self.cfg.write().unwrap() = c;
@@ -159,6 +160,53 @@ impl Core {
         db.set_auto_name(row.id, Some(&name_of(&target)))?;
         db.add_history(row.id, "rename", &path, &target, None)?;
         Ok((prop, Some(target)))
+    }
+
+    /// Rename to a name the user picked (from the candidates or typed). Keeps history; a name that
+    /// differs from the model's choice is recorded as a naming correction (SFT signal).
+    pub fn rename_to(&self, path: &Path, name: &str) -> Result<PathBuf> {
+        let cfg = self.cfg();
+        let path = path.canonicalize().with_context(|| format!("{}", path.display()))?;
+        let row = self.row_for(&path)?;
+        let given = Path::new(name.trim());
+        let cur_ext = ext_of(&path);
+        // Keep the current extension unless the user typed the same one (case-insensitive).
+        let (stem, ext) = match (ext_of(given), &cur_ext) {
+            (Some(g), Some(c)) if g.eq_ignore_ascii_case(c) => (stem_of(given), Some(c.clone())),
+            _ => (name.trim().to_string(), cur_ext.clone()),
+        };
+        let stem = fsutil::sanitize(&stem, cfg.name_max_chars.max(8) + 20);
+        if stem.is_empty() {
+            bail!("empty name");
+        }
+        let dir = path.parent().context("no parent dir")?;
+        let target = unique_path(dir, &stem, ext.as_deref(), Some(&path));
+        if target == path {
+            return Ok(path);
+        }
+        rename_excl(&path, &target)?;
+        let db = self.db.lock().unwrap();
+        db.set_path(row.id, &target)?;
+        db.add_history(row.id, "rename", &path, &target, None)?;
+        let model_choice = row
+            .naming_ctx
+            .as_deref()
+            .and_then(|c| serde_json::from_str::<NamingCtx>(c).ok())
+            .map(|c| c.chosen);
+        let is_model = model_choice.as_deref().map(|c| stem.ends_with(&fsutil::sanitize(c, 200))).unwrap_or(false);
+        db.set_auto_name(row.id, is_model.then(|| name_of(&target)).as_deref())?;
+        if cfg.collect_feedback && !is_model && row.naming_ctx.is_some() {
+            let _ = db.add_feedback(
+                "naming",
+                &json!({
+                    "ctx": row.naming_ctx.as_deref().and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok()),
+                    "auto_name": model_choice,
+                    "user_name": stem,
+                    "file": target,
+                }),
+            );
+        }
+        Ok(target)
     }
 
     // ------------------------------------------------------------------ restore

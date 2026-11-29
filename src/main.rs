@@ -43,6 +43,27 @@ enum Cmd {
         /// Show model details (OCR scores, candidates, probabilities).
         #[arg(short, long)]
         verbose: bool,
+        /// Machine-readable output (used by the app): name, options, ctx.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename a file to a chosen name (keeps history so it can be restored).
+    Rename {
+        file: PathBuf,
+        #[arg(long)]
+        to: String,
+    },
+    /// Send a control command to the running daemon: status | pause | resume | reload | log
+    Ctl { cmd: String },
+    /// Record that a search result was opened (feedback for SFT; used by the app).
+    #[command(hide = true)]
+    Opened {
+        #[arg(long)]
+        query: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        shown: Vec<String>,
     },
     /// Natural-language search (Japanese / English).
     Search {
@@ -98,6 +119,10 @@ enum ConfigCmd {
     Path,
     /// e.g. `namelia config set convert_on_extension_change true`
     Set { key: String, value: String },
+    /// Print the whole config as JSON.
+    Json,
+    /// Replace the config with JSON read from stdin (validated), then reload the daemon.
+    ApplyJson,
 }
 
 #[derive(Subcommand)]
@@ -135,6 +160,9 @@ fn run() -> Result<()> {
             }
         }
         Cmd::Daemon => {
+            if daemon::client(&json!({"cmd": "status"})).is_some() {
+                bail!("another namelia daemon is already running");
+            }
             let core = Arc::new(Core::new()?);
             let c = core.clone();
             std::thread::spawn(move || {
@@ -144,21 +172,33 @@ fn run() -> Result<()> {
             });
             daemon::run_watch_loop(core)?;
         }
-        Cmd::Name { files, apply, verbose } => {
+        Cmd::Name { files, apply, verbose, json: as_json } => {
             let mut local: Option<Core> = None;
+            let mut out_json = Vec::new();
             for f in files {
                 let f = f.canonicalize().with_context(|| f.display().to_string())?;
                 let t = std::time::Instant::now();
                 let res = match daemon::client(&json!({"cmd": "name", "path": f, "apply": apply})) {
-                    Some(r) => r.map(|v| (v["name"].as_str().unwrap_or("").to_string(), v["new_path"].as_str().map(PathBuf::from), v["ctx"].clone())),
+                    Some(r) => r,
                     None => {
                         let core = match &local {
                             Some(c) => c,
                             None => local.insert(Core::new()?),
                         };
-                        core.name_file(&f, apply).map(|(p, n)| (p.file_name(), n, serde_json::to_value(&p.ctx).unwrap()))
+                        core.name_file(&f, apply).map(|(p, n)| daemon::name_json(&core.cfg(), &p, n))
                     }
                 };
+                if as_json {
+                    out_json.push(match res {
+                        Ok(mut v) => {
+                            v["path"] = json!(f);
+                            v
+                        }
+                        Err(e) => json!({"path": f, "error": format!("{e:#}")}),
+                    });
+                    continue;
+                }
+                let res = res.map(|v| (v["name"].as_str().unwrap_or("").to_string(), v["new_path"].as_str().map(PathBuf::from), v["ctx"].clone()));
                 match res {
                     Ok((name, new, ctx)) => {
                         let arrow = if apply { "→" } else { "⇢" };
@@ -171,7 +211,9 @@ fn run() -> Result<()> {
                     Err(e) => eprintln!("{}: {e:#}", f.display()),
                 }
             }
-            if !apply {
+            if as_json {
+                println!("{}", serde_json::to_string(&out_json)?);
+            } else if !apply {
                 eprintln!("(dry run — add --apply to rename)");
             }
         }
@@ -218,6 +260,18 @@ fn run() -> Result<()> {
                 }
             }
         }
+        Cmd::Rename { file, to } => {
+            let core = Core::new()?;
+            let new = core.rename_to(&file, &to)?;
+            println!("{}", new.display());
+        }
+        Cmd::Ctl { cmd } => match daemon::client(&json!({"cmd": cmd})) {
+            Some(r) => println!("{}", serde_json::to_string(&r?)?),
+            None => bail!("daemon not running"),
+        },
+        Cmd::Opened { query, path, shown } => {
+            Core::new()?.record_open(&query, &path, &shown);
+        }
         Cmd::Restore { files, last } => {
             let core = Core::new()?;
             if let Some(n) = last {
@@ -263,6 +317,15 @@ fn run() -> Result<()> {
         Cmd::Config { action } => match action {
             ConfigCmd::Show => print!("{}", toml::to_string_pretty(&Config::load()?)?),
             ConfigCmd::Path => println!("{}", config::config_path().display()),
+            ConfigCmd::Json => println!("{}", serde_json::to_string(&Config::load()?)?),
+            ConfigCmd::ApplyJson => {
+                let mut buf = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                let c: Config = serde_json::from_str(&buf).context("invalid settings JSON")?;
+                c.save()?;
+                notify_daemon_reload();
+                println!("ok");
+            }
             ConfigCmd::Set { key, value } => {
                 let c = Config::load()?.set_key(&key, &value)?;
                 c.save()?;

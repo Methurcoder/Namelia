@@ -1,6 +1,7 @@
 # Namelia
 
-macOS 常駐の **完全ローカル** な画像・動画の自動命名＆自然文検索アプリ（Rust）。
+macOS 常駐の **完全ローカル** な画像・動画の自動命名＆自然文検索アプリです。
+エンジンは Rust、画面（メニューバー・設定・検索・Finder 連携・Spotlight）は Swift で書かれています。
 推論は LiquidAI の decision model **d1-omni-600M**（標準）／ **d1-2B**（Advanced）を llama.cpp で実行します。
 
 ## 必要なもの
@@ -11,40 +12,46 @@ brew install llama.cpp ffmpeg   # llama.cpp は v1.0.0 以上（/v1/systemone �
 
 - OCR は macOS Vision（日本語＋英語、追加インストール不要）
 - サムネイル／画像変換は `sips`（標準搭載）、動画のフレーム抽出・変換は `ffmpeg`
-- モデルは初回のみ Hugging Face から取得（600M: 約 670 MB）。以降はネット不要
+- モデルは初回のみ Hugging Face から取得（600M: 約 670 MB、2B: 約 1.3 GB）。以降はネット不要
+
+## ビルドとインストール
 
 ```bash
-cargo build --release
-./target/release/namelia setup      # 依存チェック＋モデル取得・起動確認
-./target/release/namelia install    # ログイン時に自動起動（メニューバー「名」）
+scripts/build-app.sh --install   # Namelia.app をビルドして /Applications に入れる（Xcode が必要）
+open /Applications/Namelia.app
 ```
 
-## 使い方
+`app/Namelia.xcodeproj` を Xcode で開いてビルドすることもできます。ビルド中に Rust エンジンが自動でビルドされ、`Contents/MacOS/namelia-engine` に組み込まれます。
+
+## アプリの使い方
+
+| どこから | できること |
+|---|---|
+| メニューバーのアイコン | 状態の表示、検索…、直前の変更を元に戻す、一時停止、設定…、終了 |
+| 設定ウィンドウ | 監視フォルダ、自動命名、名前の言語と日付、モデル（標準 / Advanced）、形式変換（既定オフ）、検索、学習データ、ログイン時に起動 |
+| Finder で右クリック | 「Nameliaで名前を付ける…」（AI の候補から選ぶか自分で入力）、「Nameliaで元の名前に戻す」 |
+| Spotlight | 「Nameliaで検索」アクションを選び、検索内容を入力 |
+| ショートカット.app / Siri | 「Nameliaで検索」「Nameliaで名前を付ける」 |
+| URL | `namelia://search?q=海の写真`、`namelia://rename?path=/path/to/file`、`namelia://settings`（Raycast・Alfred のキーワード登録に使えます） |
+
+Finder の右クリックに出ない場合は、システム設定 → キーボード → キーボードショートカット → サービス → 「ファイルとフォルダ」で Namelia の項目をオンにしてください。
+
+## コマンドライン
+
+設定画面の「ターミナル用コマンドをインストール」で `~/.local/bin/namelia` が作られます。
 
 | コマンド | 内容 |
 |---|---|
-| `namelia app` | メニューバー常駐（監視・検索ダイアログ・元に戻す・各種切替） |
-| `namelia daemon` | UI なし常駐 |
 | `namelia name FILE… [--apply] [-v]` | 命名案の表示（`--apply` で変更、`-v` で判定の詳細） |
-| `namelia search "スタバのレシート" [--open N]` | 自然文検索（日英） |
+| `namelia rename FILE --to NAME` | 指定した名前に変更（履歴に残り、元に戻せます） |
+| `namelia search "スターバックスのレシート" [--open N]` | 自然文検索（日英） |
 | `namelia restore FILE…` / `--last N` | 元のファイル名（変換時は元のデータ）に復元 |
 | `namelia history` | 変更履歴 |
 | `namelia convert FILE EXT` | 手動変換（元ファイルはバックアップへ） |
 | `namelia mode standard\|advanced` | d1-omni-600M ⇄ d1-2B |
-| `namelia config show\|set KEY VALUE` | 設定（`~/Library/Application Support/namelia/config.toml`） |
+| `namelia config show\|set KEY VALUE` | 設定（`~/Library/Application Support/Namelia/config.toml`） |
 | `namelia sft stats\|export OUT.jsonl` | 教師データの確認・書き出し |
-
-主な設定項目：
-
-- `watch_dirs`：監視するフォルダ（既定は `~/Desktop` と `~/Downloads`）
-- `rename_only_generic_names`：既定 true。`Screenshot…`／`IMG_1234`／`スクリーンショット…` のような機械的な名前のファイルだけを自動で変更
-- `convert_on_extension_change`：既定 **false**。true にすると、拡張子だけ変えたときに中身の形式も変換
-- `mode`：standard（d1-omni-600M）または advanced（d1-2B）
-- `model.advanced.hf`：Advanced で使うモデル（既定 `LiquidAI/d1-2B-GGUF:Q4_K_M`）
-- `model.*.gguf` / `model.*.mmproj`：ローカルの GGUF ファイル（SFT 済みモデルの差し替えに使用）
-- `model.idle_unload_secs`：無操作がこの秒数続くとモデルを解放
-- `search_use_images`：検索時に画像も参照するか
-- `store_ocr_text`：OCR の文字列を DB に保存するか
+| `namelia ctl status\|pause\|resume` | 常駐エンジンの操作 |
 
 ## 仕組み
 
@@ -69,14 +76,18 @@ d1 は**文章を生成しない判定モデル**（choice / score / yes-no の�
    5. 失敗時は一時ファイルを削除し、中身に合った拡張子へ戻して通知します。
 7. **識別**：(dev, inode, birthtime) でファイルを追跡するため、リネームや移動のあとも元の名前に戻せます。
 
-## 実測（M 系 Mac、d1-omni-600M Q8_0）
+## 実測（M 系 Mac、合成テスト画像 10 枚）
 
-- 命名：画像 0.2〜0.35 秒/枚、動画 0.6 秒/本（モデルのロード後）
-- 検索：10 ファイルで 0.5 秒（ロード後）
-- メモリ：常駐プロセス 15 MB（メニューバー版は 76 MB）、モデルのロード中は llama-server が +830 MB。90 秒操作がないと自動で解放
-- 合成テストでの精度：
-  - 命名：文字を含む画像 7/7 で正しい主題を選択
-  - 検索：top-1 で 7/8（「スタバ」のような略称は未学習）
+| | 標準 d1-omni-600M (Q8_0) | Advanced d1-2B (Q4_K_M) |
+|---|---|---|
+| 命名の速さ（ロード後） | 画像 0.2〜0.4 秒、動画 0.6〜0.8 秒 | 画像 0.5〜0.8 秒、動画 1.6 秒 |
+| 検索の速さ（ロード後） | 0.3〜0.5 秒 | 0.6〜1.2 秒 |
+| ロード中のメモリ（llama-server） | 約 0.8〜0.9 GB | 約 1.7 GB |
+| 命名 | 文字を含む画像 7/7 で主題を正しく選択 | 同じ。料理の写真を「料理」と判定できる |
+| 検索（1 位正解） | 9/10 | 7/9（重みと質問文を 600M で調整したため未最適化） |
+
+- 待機中のメモリはエンジン 15 MB とアプリだけです。モデルは 90 秒使わないと自動で解放されます。
+- 「スタバ」のような略称は、どちらのモデルも学習していません。
 
 ## 教師あり学習（SFT）
 

@@ -168,6 +168,7 @@ pub fn notify(title: &str, body: &str) {
         .spawn();
 }
 
+#[cfg_attr(not(feature = "tray"), allow(dead_code))]
 pub fn osascript(script: &str) -> Option<String> {
     let o = Command::new("/usr/bin/osascript").args(["-e", script]).output().ok()?;
     if !o.status.success() {
@@ -176,6 +177,7 @@ pub fn osascript(script: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&o.stdout).trim_end().to_string())
 }
 
+#[cfg_attr(not(feature = "tray"), allow(dead_code))]
 pub fn as_str(s: &str) -> String {
     applescript_str(s)
 }

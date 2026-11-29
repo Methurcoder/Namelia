@@ -41,6 +41,10 @@ fn make_watcher(core: &Core, tx: mpsc::Sender<PathBuf>) -> Result<notify::Recomm
     Ok(w)
 }
 
+fn parent_pid() -> Option<i32> {
+    std::env::var("NAMELIA_PARENT_PID").ok()?.parse().ok()
+}
+
 /// Blocking watch loop (run on a background thread).
 pub fn run_watch_loop(core: Arc<Core>) -> Result<()> {
     let n = core.scan_baseline()?;
@@ -82,6 +86,14 @@ pub fn run_watch_loop(core: Arc<Core>) -> Result<()> {
             }
             core.on_path_event(&p);
         }
+        // Started by Namelia.app: exit together with it (even if it was force-quit).
+        if let Some(ppid) = parent_pid() {
+            if unsafe { libc::kill(ppid, 0) } != 0 {
+                core.log("parent app exited; stopping");
+                core.model.shutdown();
+                std::process::exit(0);
+            }
+        }
         if last_reap.elapsed() > Duration::from_secs(5) {
             core.model.reap_idle(&core.cfg());
             last_reap = Instant::now();
@@ -94,7 +106,16 @@ pub fn run_watch_loop(core: Arc<Core>) -> Result<()> {
 pub fn handle(core: &Core, req: &Value) -> Value {
     let r = (|| -> Result<Value> {
         Ok(match req["cmd"].as_str().unwrap_or("") {
-            "status" => json!({"status": core.status()}),
+            "status" => {
+                let c = core.cfg();
+                json!({
+                    "status": core.status(),
+                    "paused": core.paused.load(Ordering::SeqCst),
+                    "mode": c.mode,
+                    "model_loaded": core.model.is_loaded(),
+                    "watching": c.watch_dirs,
+                })
+            }
             "search" => {
                 let q = req["query"].as_str().unwrap_or("");
                 let n = req["limit"].as_u64().unwrap_or(10) as usize;
@@ -104,7 +125,7 @@ pub fn handle(core: &Core, req: &Value) -> Value {
                 let p = PathBuf::from(req["path"].as_str().unwrap_or(""));
                 let apply = req["apply"].as_bool().unwrap_or(false);
                 let (prop, new) = core.name_file(&p, apply)?;
-                json!({"name": prop.file_name(), "new_path": new, "ctx": prop.ctx})
+                name_json(&core.cfg(), &prop, new)
             }
             "opened" => {
                 let shown: Vec<String> = req["shown"]
@@ -135,6 +156,16 @@ pub fn handle(core: &Core, req: &Value) -> Value {
         Ok(v) => json!({"ok": true, "result": v}),
         Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
     }
+}
+
+/// JSON for a naming proposal: chosen file name, ranked options (full file names), context.
+pub fn name_json(cfg: &crate::config::Config, prop: &crate::namer::Proposal, new: Option<PathBuf>) -> Value {
+    json!({
+        "name": prop.file_name(),
+        "new_path": new,
+        "options": prop.options(cfg.name_max_chars),
+        "ctx": prop.ctx,
+    })
 }
 
 pub fn run_ipc(core: Arc<Core>) -> Result<()> {

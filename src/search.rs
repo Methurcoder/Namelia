@@ -34,15 +34,49 @@ fn bigrams(s: &str) -> HashSet<(char, char)> {
     c.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
+fn is_hiragana(c: char) -> bool {
+    ('\u{3041}'..='\u{309f}').contains(&c)
+}
+
+/// Query terms: split on spaces/punctuation and on hiragana runs (particles such as の・を・で),
+/// so 「スターバックスのレシート」 -> [スターバックス, レシート]. All-hiragana queries are kept whole.
+pub fn terms(q: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for w in q.split(|c: char| c.is_whitespace() || "、。,.!?！？・/".contains(c)) {
+        if w.is_empty() {
+            continue;
+        }
+        if w.chars().all(is_hiragana) {
+            out.push(w.to_string());
+            continue;
+        }
+        let mut cur = String::new();
+        for c in w.chars() {
+            if is_hiragana(c) {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(c);
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out.retain(|t| t.chars().count() >= 2);
+    out
+}
+
 /// 0..1 lexical relevance (term hits + character-bigram overlap).
 pub fn lexical(query: &str, text: &str) -> f32 {
     let q = norm(query);
     let t = norm(text);
-    let terms: Vec<&str> = q.split_whitespace().filter(|w| w.chars().count() >= 2).collect();
+    let terms = terms(&q);
     let term_hit = if terms.is_empty() {
         0.0
     } else {
-        terms.iter().filter(|w| t.contains(*w)).count() as f32 / terms.len() as f32
+        terms.iter().filter(|w| t.contains(w.as_str())).count() as f32 / terms.len() as f32
     };
     let qb = bigrams(&q);
     let bg = if qb.is_empty() {
@@ -156,7 +190,7 @@ pub fn search(cfg: &Config, model: &ModelManager, rows: Vec<FileRow>, query: &st
             let m = 0.5 * list_scores[i] / lmax + 0.5 * point[i];
             Hit {
                 path: c.row.path.display().to_string(),
-                score: 0.8 * m + 0.2 * c.lex,
+                score: 0.65 * m + 0.35 * c.lex,
                 model: m,
                 lexical: c.lex,
                 kind: c.kind.as_str().into(),
@@ -261,5 +295,8 @@ mod tests {
         assert!(lexical("請求書 amazon", "2026-11-29_請求書_Amazon.png") > 0.9);
         assert!(lexical("猫の写真", "2026-01-01_動物_ねこ.jpg") < 0.3);
         assert!(lexical("領収書", "ご領収書 株式会社") > 0.5);
+        assert_eq!(terms("スターバックスのレシート"), vec!["スターバックス", "レシート"]);
+        assert_eq!(terms("ランチの約束をしたチャット"), vec!["ランチ", "約束", "チャット"]);
+        assert!(lexical("スターバックスのレシート", "スターバックス コーヒー 渋谷") > 0.5);
     }
 }
