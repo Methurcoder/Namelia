@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Namelia — スクショも動画も、AI が名前を付けて、ことばで探せる</title>
+<meta name="description" content="スクリーンショット・写真・画面収録に、AI が中身を見て名前を付けます。ことばで探せて、いつでも元に戻せます。すべて PC の中で動く Mac / Windows アプリ。無料・オープンソース。">
+<meta property="og:title" content="Namelia">
+<meta property="og:description" content="スクショも動画も、AI が名前を付けて、ことばで探せる。">
+<meta property="og:image" content="https://namelia.arils.jp/assets/og.png">
+<meta property="og:url" content="https://namelia.arils.jp/">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#070818">
+<link rel="icon" href="assets/namelia-icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="assets/namelia-256.png">
+<script>
+  /* Pick the skin before first paint (like arils.jp): #hash > saved choice > device. */
+  (() => {
+    const ua = navigator.userAgent;
+    const plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
+    let device = "liquid";
+    if (/Android/i.test(ua)) device = "material";
+    else if (/iPhone|iPad|iPod/.test(ua) || /Mac/i.test(plat) || /Macintosh/.test(ua)) device = "liquid";
+    else if (/Win/i.test(plat) || /Windows/.test(ua)) device = "winui";
+    else if (/CrOS|Linux/i.test(ua)) device = "material";
+    const skins = ["liquid", "material", "winui"];
+    let saved = null;
+    try { saved = localStorage.getItem("namelia-ui"); } catch (e) {}
+    const hash = location.hash.slice(1);
+    const ui = skins.includes(hash) ? hash : skins.includes(saved) ? saved : device;
+    document.documentElement.dataset.ui = ui;
+    window.__nameliaDevice = device;
+    const loadMaterialFonts = () => {
+      if (document.getElementById("material-fonts")) return;
+      const link = document.createElement("link");
+      link.id = "material-fonts"; link.rel = "stylesheet";
+      link.href = "https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&family=Roboto+Flex:opsz,wght@8..144,400..700&display=swap";
+      document.head.appendChild(link);
+    };
+    if (ui === "material") loadMaterialFonts();
+    new MutationObserver(() => { if (document.documentElement.dataset.ui === "material") loadMaterialFonts(); })
+      .observe(document.documentElement, { attributes: true, attributeFilter: ["data-ui"] });
+  })();
+</script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="sky" aria-hidden="true"><div class="stars far"></div><div class="stars mid"></div><div class="stars near"></div></div>
+
+<header class="nav">
+  <a class="brand" href="#top"><img src="assets/namelia-icon.svg" alt=""><span>Namelia</span></a>
+  <nav>
+    <a href="#features" data-t="nav.features">できること</a>
+    <a href="#download" data-t="nav.download">ダウンロード</a>
+    <a class="star-pill" href="https://github.com/Methurcoder/Namelia" target="_blank" rel="noopener" data-star-link>
+      <span class="star-glyph">★</span><span data-t="star.pill">Star</span><b class="star-count" hidden></b>
+    </a>
+    <button class="lang" id="lang" type="button">English</button>
+  </nav>
+</header>
+
+<main id="top">
+  <section class="hero">
+    <img class="hero-icon" src="assets/namelia-icon.svg" alt="">
+    <h1>Namelia</h1>
+    <p class="tagline" data-t="hero.tagline">スクショも動画も、AI が名前を付けて、ことばで探せる。</p>
+    <p class="lead" data-t="hero.lead">「スクリーンショット 2026-11-29 235838.png」を、中身がわかる名前に。すべて PC の中で動きます。</p>
+    <div class="hero-actions">
+      <a class="button primary" href="#download" data-t="hero.cta">無料でダウンロード</a>
+      <a class="button" href="https://github.com/Methurcoder/Namelia" data-t="hero.github">GitHub で見る</a>
+    </div>
+    <video class="promo" id="promo" src="assets/promo-ja.mp4" autoplay muted loop playsinline></video>
+  </section>
+
+  <section class="rename-demo" aria-labelledby="demo-title">
+    <h2 id="demo-title" data-t="demo.title">たとえば、こんな名前に</h2>
+    <ul class="demo-list">
+      <li><code class="old">Screenshot 2026-11-29 at 10.11.12.png</code><span class="arrow">→</span><code class="new">2026-11-29_ご請求書.png</code></li>
+      <li><code class="old">IMG_5501.jpg</code><span class="arrow">→</span><code class="new">2026-11-29_スターバックス_コーヒー.jpg</code></li>
+      <li><code class="old">画面収録 2026-11-03 15.08.50.mov</code><span class="arrow">→</span><code class="new">2026-11-03_OpenAI_DevDay_2026_Sam_Altman.mov</code></li>
+      <li><code class="old">スクリーンショット 2026-11-29 235838.png</code><span class="arrow">→</span><code class="new">2026-11-29_Microsoft_Defender_SmartScreen.png</code></li>
+    </ul>
+  </section>
+
+  <section class="features" id="features">
+    <article>
+      <h3 data-t="f1.title">増えたスクショに、自動で名前</h3>
+      <p data-t="f1.text">デスクトップやダウンロードを見守り、「IMG_1234」のような機械的な名前のファイルだけに名前を付けます。</p>
+    </article>
+    <article>
+      <h3 data-t="f2.title">動画も中身で</h3>
+      <p data-t="f2.text">いくつかの場面を見て命名します。イベントの動画なら、登壇者よりイベント名を先に。</p>
+    </article>
+    <article>
+      <h3 data-t="f3.title">右クリックで付け直す</h3>
+      <p data-t="f3.text">「Namelia で名前を付ける…」から、AI の候補を選ぶか自分で入力。まとめて何枚でも。</p>
+    </article>
+    <article>
+      <h3 data-t="f4.title">ことばで探せる</h3>
+      <p data-t="f4.text">「去年の請求書」「海の写真」のように探せます。Mac は Spotlight、Windows は Ctrl + Alt + N から。</p>
+    </article>
+    <article>
+      <h3 data-t="f5.title">いつでも元どおり</h3>
+      <p data-t="f5.text">付けた名前は「元の名前に戻す」で取り消せます。勝手に上書きすることもありません。</p>
+    </article>
+    <article>
+      <h3 data-t="f6.title">拡張子を変えると、形式も</h3>
+      <p data-t="f6.text">設定でオンにすると、.png を .jpg に変えるだけで中身も変換。失敗したら元に戻して守ります。</p>
+    </article>
+  </section>
+
+  <section class="download" id="download">
+    <h2 data-t="dl.title">ダウンロード</h2>
+    <p class="muted" id="releaseLine" data-t="dl.loading">最新版を確認しています…</p>
+
+    <div class="platforms">
+      <article class="platform" id="card-mac" data-os="mac">
+        <div class="os">Mac</div>
+        <p class="req" data-t="mac.req">macOS 15 以降・Apple シリコン（M1 以降）</p>
+        <a class="button primary big" id="btn-mac" href="https://github.com/Methurcoder/Namelia/releases/latest">
+          <span data-t="mac.button">Mac 版をダウンロード</span>
+          <small id="file-mac"></small>
+        </a>
+        <ol class="steps">
+          <li data-t="mac.s1">ターミナルで <code>brew install llama.cpp ffmpeg</code>（AI の実行に使います）</li>
+          <li data-t="mac.s2">ダウンロードした zip を開き、Namelia を「アプリケーション」へ</li>
+          <li data-t="mac.s3" id="macPreviewStep">プレビュー版は、最初の起動だけ「システム設定 › プライバシーとセキュリティ › このまま開く」で許可</li>
+          <li data-t="mac.s4">メニューバーのアイコンから使い始めます</li>
+        </ol>
+        <details id="macVideo" hidden>
+          <summary data-t="mac.video">最初の起動の手順を動画で見る</summary>
+          <video id="firstLaunchMac" data-src="assets/first-launch-mac-{lang}.mp4" controls muted playsinline preload="none"></video>
+        </details>
+      </article>
+
+      <article class="platform" id="card-win" data-os="win">
+        <div class="os">Windows</div>
+        <p class="req" data-t="win.req">Windows 10 / 11（64 ビット）・メモリ 8 GB 以上推奨・GPU 不要</p>
+        <a class="button primary big" id="btn-win" href="https://github.com/Methurcoder/Namelia/releases/latest">
+          <span data-t="win.button">Windows 版をダウンロード</span>
+          <small id="file-win"></small>
+        </a>
+        <ol class="steps">
+          <li data-t="win.s1">ダウンロードした zip を展開し、Namelia.exe を開く</li>
+          <li data-t="win.s2">「Windows によって PC が保護されました」と出たら「詳細情報 › 実行」</li>
+          <li data-t="win.s3">Visual C++ ランタイムを求められたら、案内に沿って入れる</li>
+          <li data-t="win.s4">名前が変わらないときは、Windows セキュリティで Namelia を許可（動画の後半）</li>
+        </ol>
+        <details>
+          <summary data-t="win.video">最初の起動の手順を動画で見る</summary>
+          <video id="firstLaunchWin" data-src="assets/first-launch-windows-{lang}.mp4" controls muted playsinline preload="none"></video>
+        </details>
+      </article>
+    </div>
+
+    <p class="notice" id="mobileNotice" hidden data-t="dl.mobile">Namelia はパソコン用のアプリです。Mac か Windows のパソコンで開いてください。</p>
+
+    <details class="files">
+      <summary data-t="files.title">Release に並んでいるファイルの見分け方</summary>
+      <p class="muted" data-t="files.lead">ふつうは上のボタンだけで足ります。GitHub の Release ページには、次のファイルが並んでいます。</p>
+      <table>
+        <thead><tr><th data-t="files.name">ファイル</th><th data-t="files.use">用途</th></tr></thead>
+        <tbody id="fileTable"></tbody>
+      </table>
+    </details>
+
+    <details class="files">
+      <summary data-t="more.title">AI モデル・署名・削除について</summary>
+      <ul class="plain">
+        <li data-t="more.model">最初の命名で LFM3-Omni-2B（約 1.4 GB）、最初の検索で d1-2B（約 1.3 GB）を Hugging Face から取得します。そのあとはネットにつながなくても動きます。設定で軽量なモデルも選べます。</li>
+        <li data-t="more.sign">Windows 版と Mac のプレビュー版には Microsoft・Apple の公式署名がないため、最初の起動で OS の確認画面が出ます。</li>
+        <li data-t="more.remove">削除するときは、Namelia を終了してアプリを消します。Windows ではフォルダで「namelia-cli.exe uninstall」を実行すると、右クリックメニューも消えます。</li>
+        <li data-t="more.help">うまくいかないときは GitHub の Issues で教えてください。</li>
+      </ul>
+    </details>
+  </section>
+
+  <section class="safety">
+    <h2 data-t="safe.title">安心して使えるように</h2>
+    <ul class="cards">
+      <li><b data-t="safe.local">ファイルは外に送りません</b><span data-t="safe.local.text">文字の読み取りも AI も、この PC の中だけで動きます。要約や埋め込みも保存しません。</span></li>
+      <li><b data-t="safe.undo">いつでも元に戻せます</b><span data-t="safe.undo.text">名前の変更はすべて記録され、元の名前に戻せます。形式変換の前のファイルはバックアップします。</span></li>
+      <li><b data-t="safe.free">無料・オープンソース</b><span data-t="safe.free.text">ソースコードはすべて GitHub で公開しています（MIT ライセンス）。</span></li>
+    </ul>
+  </section>
+
+  <section class="faq">
+    <h2 data-t="faq.title">よくある質問</h2>
+    <div class="faq-list">
+    <details><summary data-t="faq.q1">勝手に大事なファイルの名前が変わりませんか？</summary><p data-t="faq.a1">自動で変えるのは「IMG_1234」「スクリーンショット…」のような機械的な名前のファイルだけです。見守るフォルダも設定で選べます。</p></details>
+    <details><summary data-t="faq.q2">GPU は必要ですか？</summary><p data-t="faq.a2">いりません。CPU とメモリだけで動きます（モデル使用中は約 2 GB）。しばらく使わないとモデルをメモリから外します。</p></details>
+    <details><summary data-t="faq.q3">日本語のファイル名になりますか？</summary><p data-t="faq.a3">はい。名前の言語は日本語・英語・システムに合わせる、から選べます。検索もどちらのことばでもできます。</p></details>
+    <details><summary data-t="faq.q4">お金はかかりますか？</summary><p data-t="faq.a4">かかりません。AI もすべて手元で動くので、利用料もありません。</p></details>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="links">
+    <a href="https://github.com/Methurcoder/Namelia">GitHub</a>
+    <a href="https://github.com/Methurcoder/Namelia/blob/main/LICENSE" data-t="foot.license">ライセンス（MIT）</a>
+    <a href="https://github.com/Methurcoder/Namelia/issues" data-t="foot.issues">問い合わせ（Issues）</a>
+    <a href="https://castor.arils.jp/" data-t="foot.castor">Castor（デスクトップの相棒）</a>
+    <a href="https://arils.jp/">arils.jp</a>
+  </div>
+  <div class="switch">
+    <p id="switch-note" data-t="foot.skin">見た目を切り替える</p>
+    <div class="seg" role="radiogroup" aria-labelledby="switch-note">
+      <label><input type="radio" name="ui" value="auto"><span data-t="foot.auto">自動</span></label>
+      <label><input type="radio" name="ui" value="liquid"><span>Liquid Glass</span></label>
+      <label><input type="radio" name="ui" value="material"><span>Material 3</span></label>
+      <label><input type="radio" name="ui" value="winui"><span>WinUI</span></label>
+    </div>
+  </div>
+</footer>
+
+<aside class="thanks" id="thanks" hidden role="status">
+  <div class="thanks-star">★</div>
+  <div class="thanks-body">
+    <b data-t="thanks.title">ダウンロードを始めました</b>
+    <span data-t="thanks.text">待っているあいだに、GitHub で ★ をもらえるとうれしいです。個人で開発している Namelia のいちばんの励みになります。</span>
+    <div class="thanks-actions">
+      <a class="button primary" href="https://github.com/Methurcoder/Namelia" target="_blank" rel="noopener" data-star-link>★ <span data-t="thanks.star">Star する</span></a>
+      <button class="button" type="button" id="thanksLater" data-t="thanks.later">あとで</button>
+    </div>
+  </div>
+</aside>
+
+<script src="site.js"></script>
+</body>
+</html>

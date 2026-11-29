@@ -3,3 +3,5 @@ target/
 xcuserdata/
 *.xcuserstate
 dist/
+promo/out/
+.DS_Store
