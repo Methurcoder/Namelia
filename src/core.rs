@@ -1,0 +1,443 @@
+//! Shared application core: config, DB, model, and the file operations
+//! (auto-naming, rename tracking, extension-change conversion, restore, feedback).
+use crate::config::{self, Config};
+use crate::convert::{self, Outcome};
+use crate::db::{Db, FileRow, HistoryRow};
+use crate::fsutil::{self, ext_of, name_of, rename_excl, stem_of, unique_path};
+use crate::media::{self, Kind};
+use crate::model::ModelManager;
+use crate::namer::{self, NamingCtx, Proposal};
+use crate::search::{self, Hit};
+use anyhow::{bail, Context, Result};
+use serde_json::json;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, RwLock};
+
+pub struct Core {
+    cfg: RwLock<Config>,
+    pub db: Mutex<Db>,
+    pub model: ModelManager,
+    pub paused: AtomicBool,
+    pub reload: AtomicBool,
+    pub log: Mutex<Vec<String>>,
+}
+
+pub fn identity(p: &Path) -> Result<(u64, u64, i64)> {
+    let m = std::fs::symlink_metadata(p)?;
+    let bt = m
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    Ok((m.dev(), m.ino(), bt))
+}
+
+impl Core {
+    pub fn new() -> Result<Self> {
+        let cfg = Config::load()?;
+        let db = Db::open(&config::db_path())?;
+        Ok(Self {
+            cfg: RwLock::new(cfg),
+            db: Mutex::new(db),
+            model: ModelManager::new(),
+            paused: AtomicBool::new(false),
+            reload: AtomicBool::new(false),
+            log: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn cfg(&self) -> Config {
+        self.cfg.read().unwrap().clone()
+    }
+
+    pub fn set_cfg(&self, c: Config) -> Result<()> {
+        c.save()?;
+        *self.cfg.write().unwrap() = c;
+        self.reload.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn reload_cfg(&self) -> Result<()> {
+        *self.cfg.write().unwrap() = Config::load()?;
+        self.reload.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn log(&self, msg: impl Into<String>) {
+        let m = format!("{} {}", chrono::Local::now().format("%H:%M:%S"), msg.into());
+        eprintln!("{m}");
+        let mut l = self.log.lock().unwrap();
+        l.push(m);
+        let n = l.len();
+        if n > 200 {
+            l.drain(..n - 200);
+        }
+    }
+
+    fn row_for(&self, path: &Path) -> Result<FileRow> {
+        let db = self.db.lock().unwrap();
+        if let Some(r) = db.by_path(path)? {
+            return Ok(r);
+        }
+        let (dev, ino, bt) = identity(path)?;
+        if let Some(r) = db.by_inode(dev, ino, bt)? {
+            db.set_path(r.id, path)?;
+            return Ok(db.by_id(r.id)?.unwrap());
+        }
+        let id = db.insert_seen(path, dev, ino, bt)?;
+        Ok(db.by_id(id)?.unwrap())
+    }
+
+    // ------------------------------------------------------------------ naming
+
+    /// Analyse a file and propose a name. Identical content already named => reuse that decision.
+    pub fn propose(&self, path: &Path) -> Result<(Proposal, String)> {
+        let cfg = self.cfg();
+        let hash = media::hash_file(path)?;
+        let dup = {
+            let db = self.db.lock().unwrap();
+            db.by_hash(&hash)?
+                .into_iter()
+                .find(|r| r.path != path && r.naming_ctx.is_some() && r.auto_name.is_some())
+        };
+        if let Some(d) = dup {
+            if let Some(ctx) = serde_json::from_str::<NamingCtx>(d.naming_ctx.as_deref().unwrap()).ok().filter(|c| c.model_used) {
+                let date = d.capture_date.clone();
+                let body = fsutil::sanitize(&ctx.chosen, cfg.name_max_chars.saturating_sub(11).max(8));
+                let stem = match (&date, cfg.date_prefix) {
+                    (Some(dt), true) => format!("{dt}_{body}"),
+                    _ => body,
+                };
+                return Ok((
+                    Proposal {
+                        stem,
+                        ext: ext_of(path).map(|e| e.to_lowercase()),
+                        kind: namer::kind_of(path),
+                        date,
+                        ocr_text: d.ocr_text.clone().unwrap_or_default(),
+                        ctx,
+                    },
+                    hash,
+                ));
+            }
+        }
+        let p = namer::analyze(&cfg, &self.model, path)?;
+        Ok((p, hash))
+    }
+
+    /// Propose (and with `apply`, perform) a rename. Returns the proposal and the new path.
+    pub fn name_file(&self, path: &Path, apply: bool) -> Result<(Proposal, Option<PathBuf>)> {
+        let cfg = self.cfg();
+        let path = path.canonicalize().with_context(|| format!("{}", path.display()))?;
+        let row = self.row_for(&path)?;
+        let (prop, hash) = self.propose(&path)?;
+        {
+            let db = self.db.lock().unwrap();
+            db.set_analysis(
+                row.id,
+                &hash,
+                prop.kind.as_str(),
+                cfg.store_ocr_text.then_some(prop.ocr_text.as_str()),
+                Some(&serde_json::to_string(&prop.ctx)?),
+                prop.date.as_deref(),
+            )?;
+        }
+        if !apply {
+            return Ok((prop, None));
+        }
+        let dir = path.parent().context("no parent dir")?;
+        let target = unique_path(dir, &prop.stem, prop.ext.as_deref(), Some(&path));
+        if target == path {
+            return Ok((prop, Some(path)));
+        }
+        rename_excl(&path, &target)?;
+        let db = self.db.lock().unwrap();
+        db.set_path(row.id, &target)?;
+        db.set_auto_name(row.id, Some(&name_of(&target)))?;
+        db.add_history(row.id, "rename", &path, &target, None)?;
+        Ok((prop, Some(target)))
+    }
+
+    // ------------------------------------------------------------------ restore
+
+    fn undo_entry(&self, h: &HistoryRow) -> Result<PathBuf> {
+        let db_row = self.db.lock().unwrap().by_id(h.file_id)?;
+        let current = db_row.as_ref().map(|r| r.path.clone()).unwrap_or(h.to_path.clone());
+        if !current.exists() {
+            bail!("{} no longer exists", current.display());
+        }
+        let dir = current.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let out = match h.action.as_str() {
+            "rename" => {
+                let target = unique_path(&dir, &stem_of(&h.from_path), ext_of(&h.from_path).as_deref(), Some(&current));
+                rename_excl(&current, &target)?;
+                target
+            }
+            "convert" => {
+                let backup = h.backup_path.as_ref().context("no backup recorded")?;
+                if !backup.exists() {
+                    bail!("backup {} is gone", backup.display());
+                }
+                let target = unique_path(&dir, &stem_of(&h.from_path), ext_of(&h.from_path).as_deref(), None);
+                std::fs::copy(backup, &target)?;
+                // Keep the converted version in backups too, never delete user data.
+                convert::backup_copy(&current, &name_of(&current))?;
+                std::fs::remove_file(&current)?;
+                target
+            }
+            other => bail!("cannot undo action {other}"),
+        };
+        let db = self.db.lock().unwrap();
+        if let Some(r) = db_row {
+            db.set_path(r.id, &out)?;
+            if let Ok((dev, ino, bt)) = identity(&out) {
+                let _ = db.update_identity(r.id, dev, ino, bt);
+            }
+            if h.action == "rename" {
+                db.set_auto_name(r.id, None)?;
+            }
+            if self.cfg().collect_feedback {
+                if let (Some(ctx), true) = (r.naming_ctx.as_ref(), h.action == "rename") {
+                    let _ = db.add_feedback(
+                        "naming",
+                        &json!({"ctx": serde_json::from_str::<serde_json::Value>(ctx).ok(), "rejected": stem_of(&h.to_path), "file": out}),
+                    );
+                }
+            }
+        }
+        db.mark_undone(h.id)?;
+        Ok(out)
+    }
+
+    /// Restore the original name (and original bytes if converted) of `path`.
+    pub fn restore_file(&self, path: &Path) -> Result<PathBuf> {
+        let path = path.canonicalize()?;
+        let row = self.row_for(&path)?;
+        let hist = self.db.lock().unwrap().history_for_file(row.id)?;
+        let mut cur = path.clone();
+        for h in &hist {
+            cur = self.undo_entry(h)?;
+        }
+        if hist.is_empty() && name_of(&cur) != row.original_name {
+            let p = Path::new(&row.original_name);
+            let target = unique_path(cur.parent().unwrap(), &stem_of(p), ext_of(p).as_deref(), Some(&cur));
+            rename_excl(&cur, &target)?;
+            self.db.lock().unwrap().set_path(row.id, &target)?;
+            cur = target;
+        }
+        Ok(cur)
+    }
+
+    /// Undo the most recent `n` operations.
+    pub fn undo_last(&self, n: usize) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let hist = self.db.lock().unwrap().history(n, false)?;
+        let mut out = vec![];
+        for h in hist {
+            let to = self.undo_entry(&h)?;
+            out.push((h.to_path.clone(), to));
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------ watching
+
+    /// Record everything already in the watched folders (these are NOT auto-renamed).
+    pub fn scan_baseline(&self) -> Result<usize> {
+        let cfg = self.cfg();
+        let mut n = 0;
+        for d in &cfg.watch_dirs {
+            let mut stack = vec![d.clone()];
+            while let Some(dir) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if fsutil::is_hidden_or_partial(&p) {
+                        continue;
+                    }
+                    let Ok(ft) = e.file_type() else { continue };
+                    if ft.is_dir() {
+                        if cfg.recursive {
+                            stack.push(p);
+                        }
+                        continue;
+                    }
+                    if !ft.is_file() {
+                        continue;
+                    }
+                    let db = self.db.lock().unwrap();
+                    if db.by_path(&p)?.is_some() {
+                        continue;
+                    }
+                    let (dev, ino, bt) = identity(&p)?;
+                    match db.by_inode(dev, ino, bt)? {
+                        Some(r) if !r.path.exists() => db.set_path(r.id, &p)?,
+                        _ => {
+                            db.insert_seen(&p, dev, ino, bt)?;
+                        }
+                    }
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    /// A path changed in a watched folder (debounced). Decides: new file → auto-name,
+    /// moved/renamed → track (+ extension-change conversion, + correction feedback).
+    pub fn on_path_event(&self, path: &Path) {
+        if let Err(e) = self.on_path_event_inner(path) {
+            self.log(format!("error {}: {e:#}", path.display()));
+        }
+    }
+
+    fn on_path_event_inner(&self, path: &Path) -> Result<()> {
+        if fsutil::is_hidden_or_partial(path) {
+            return Ok(());
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else { return Ok(()) };
+        if !meta.is_file() || meta.len() == 0 {
+            return Ok(());
+        }
+        let cfg = self.cfg();
+        if !config::is_under_watch(&cfg, path) {
+            return Ok(());
+        }
+        let (dev, ino, bt) = identity(path)?;
+        let (by_path, by_inode) = {
+            let db = self.db.lock().unwrap();
+            (db.by_path(path)?, db.by_inode(dev, ino, bt)?)
+        };
+        if let Some(r) = &by_path {
+            if r.dev == dev && r.inode == ino {
+                return Ok(()); // known file, content change only
+            }
+        }
+        match by_inode {
+            Some(row) if row.path != path && !row.path.exists() => {
+                let old = row.path.clone();
+                self.db.lock().unwrap().set_path(row.id, path)?;
+                self.on_renamed(&row, &old, path, &cfg);
+                Ok(())
+            }
+            _ => {
+                let id = self.db.lock().unwrap().insert_seen(path, dev, ino, bt)?;
+                let _ = id;
+                self.maybe_auto_name(path, &cfg)
+            }
+        }
+    }
+
+    fn on_renamed(&self, row: &FileRow, old: &Path, new: &Path, cfg: &Config) {
+        let same_dir = old.parent() == new.parent();
+        let ext_only = same_dir
+            && stem_of(old) == stem_of(new)
+            && ext_of(old).map(|e| e.to_lowercase()) != ext_of(new).map(|e| e.to_lowercase());
+        if ext_only {
+            if !cfg.convert_on_extension_change || self.paused.load(Ordering::SeqCst) {
+                return;
+            }
+            self.log(format!("extension change detected: {} -> {}", name_of(old), name_of(new)));
+            match convert::convert_after_ext_change(new, old) {
+                Outcome::Converted { from, to, backup } => {
+                    let db = self.db.lock().unwrap();
+                    if let Ok((dev, ino, bt)) = identity(new) {
+                        let _ = db.update_identity(row.id, dev, ino, bt);
+                    }
+                    let _ = db.add_history(row.id, "convert", old, new, Some(&backup));
+                    drop(db);
+                    self.log(format!("converted {} {} -> {}", name_of(new), from.ext(), to.ext()));
+                    if cfg.notify {
+                        fsutil::notify("Namelia", &format!("{} を {} → {} に変換しました", name_of(new), from.ext(), to.ext()));
+                    }
+                }
+                Outcome::Reverted { to, reason } => {
+                    let _ = self.db.lock().unwrap().set_path(row.id, &to);
+                    self.log(format!("conversion failed, file protected as {}: {reason}", to.display()));
+                    if cfg.notify {
+                        fsutil::notify(
+                            "Namelia: 変換失敗 / conversion failed",
+                            &format!("{} は元の形式のまま保護しました。{reason}", name_of(&to)),
+                        );
+                    }
+                }
+                Outcome::Skipped(_) => {}
+            }
+            return;
+        }
+        // The user renamed one of our auto-named files: that's a naming correction (SFT signal).
+        if cfg.collect_feedback && row.auto_name.as_deref() == Some(name_of(old).as_str()) && stem_of(old) != stem_of(new) {
+            let db = self.db.lock().unwrap();
+            let _ = db.add_feedback(
+                "naming",
+                &json!({
+                    "ctx": row.naming_ctx.as_deref().and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok()),
+                    "auto_name": stem_of(old),
+                    "user_name": stem_of(new),
+                    "file": new,
+                }),
+            );
+            let _ = db.set_auto_name(row.id, None);
+        }
+    }
+
+    fn maybe_auto_name(&self, path: &Path, cfg: &Config) -> Result<()> {
+        if !cfg.auto_rename || self.paused.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let kind = namer::kind_of(path);
+        if !matches!(kind, Kind::Image | Kind::Video) {
+            return Ok(());
+        }
+        if cfg.rename_only_generic_names && !fsutil::is_generic_name(&stem_of(path)) {
+            return Ok(());
+        }
+        let t = std::time::Instant::now();
+        let (_, new) = self.name_file(path, true)?;
+        if let Some(new) = new {
+            if new != path {
+                self.log(format!("renamed {} -> {} ({:.1}s)", name_of(path), name_of(&new), t.elapsed().as_secs_f32()));
+                if cfg.notify {
+                    fsutil::notify("Namelia", &format!("{} → {}", name_of(path), name_of(&new)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ search
+
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
+        let cfg = self.cfg();
+        let rows = self.db.lock().unwrap().all_files()?;
+        search::search(&cfg, &self.model, rows, query, limit)
+    }
+
+    /// User opened a search hit: positive example (hits ranked above it: weak negatives).
+    pub fn record_open(&self, query: &str, opened: &str, shown: &[String]) {
+        if !self.cfg().collect_feedback {
+            return;
+        }
+        let above: Vec<&str> = shown.iter().take_while(|h| h.as_str() != opened).map(|h| h.as_str()).collect();
+        let _ = self
+            .db
+            .lock()
+            .unwrap()
+            .add_feedback("search", &json!({"query": query, "opened": opened, "skipped": above}));
+    }
+
+    pub fn status(&self) -> String {
+        let cfg = self.cfg();
+        let (files, hist, fb) = self.db.lock().unwrap().counts().unwrap_or((0, 0, 0));
+        format!(
+            "{} | mode: {:?} | model: {} | watching {} folder(s) | files {files}, operations {hist}, feedback {fb} | convert-on-ext-change: {}",
+            if self.paused.load(Ordering::SeqCst) { "paused" } else { "running" },
+            cfg.mode,
+            if self.model.is_loaded() { "loaded" } else { "unloaded" },
+            cfg.watch_dirs.len(),
+            if cfg.convert_on_extension_change { "on" } else { "off" },
+        )
+    }
+}

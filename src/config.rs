@@ -1,0 +1,272 @@
+//! Settings (TOML) and application directories.
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// d1-omni-600M (default, fast, ~0.7 GB incl. vision projector)
+    Standard,
+    /// d1-2B (more accurate, better Japanese, ~1.3 GB)
+    Advanced,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NameLang {
+    Auto,
+    Ja,
+    En,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelSpec {
+    /// `repo:quant` passed to `llama-server -hf` (downloaded once, then cached locally).
+    pub hf: String,
+    /// Local GGUF path. Overrides `hf` (use this for a fine-tuned / SFT model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gguf: Option<PathBuf>,
+    /// Local multimodal projector GGUF (needed with `gguf` for image input).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelConfig {
+    /// llama.cpp server binary (needs >= v1.0.0 for `/v1/systemone`).
+    pub llama_server: String,
+    pub standard: ModelSpec,
+    pub advanced: ModelSpec,
+    /// 0 = pick a free port.
+    pub port: u16,
+    /// Unload the model (kill llama-server) after this many idle seconds -> near-zero RAM when idle.
+    pub idle_unload_secs: u64,
+    /// Context per parallel slot; also used as the micro-batch (d1 evaluates a whole question in one batch).
+    pub ctx_per_slot: u32,
+    /// Parallel requests served by llama-server (search reranking fans out over these).
+    pub parallel: u32,
+    pub gpu_layers: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
+    /// First start may download the model.
+    pub startup_timeout_secs: u64,
+    /// Max images sent per request (video frames).
+    pub max_images: usize,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self {
+            llama_server: "llama-server".into(),
+            standard: ModelSpec {
+                hf: "LiquidAI/d1-omni-600M-GGUF:Q8_0".into(),
+                gguf: None,
+                mmproj: None,
+            },
+            advanced: ModelSpec {
+                hf: "LiquidAI/d1-2B-GGUF:Q4_K_M".into(),
+                gguf: None,
+                mmproj: None,
+            },
+            port: 0,
+            idle_unload_secs: 90,
+            ctx_per_slot: 8192,
+            parallel: 4,
+            gpu_layers: 99,
+            threads: None,
+            startup_timeout_secs: 900,
+            max_images: 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Folders watched for new images / videos.
+    pub watch_dirs: Vec<PathBuf>,
+    pub recursive: bool,
+    /// Automatically rename new files in watched folders.
+    pub auto_rename: bool,
+    /// Only auto-rename files whose current name looks machine-generated
+    /// (Screenshot…, IMG_1234, スクリーンショット…, UUIDs…). Hand-named files are left alone.
+    pub rename_only_generic_names: bool,
+    /// standard = d1-omni-600M, advanced = d1-2B
+    pub mode: Mode,
+    pub name_language: NameLang,
+    pub name_max_chars: usize,
+    /// Prefix names with the capture date (YYYY-MM-DD_).
+    pub date_prefix: bool,
+    /// Frames extracted from each video for OCR + model analysis.
+    pub video_frames: usize,
+    /// Detect "extension-only" renames and convert the real file format. Default OFF.
+    pub convert_on_extension_change: bool,
+    /// Days to keep original files backed up before conversion.
+    pub backup_keep_days: u32,
+    /// Keep the raw OCR text in the local DB for lexical pre-filtering at search time.
+    /// (Summaries / embeddings are never stored: relevance is inferred at query time.)
+    pub store_ocr_text: bool,
+    /// Candidates reranked by the model per search.
+    pub search_rerank_top: usize,
+    /// Send thumbnails to the model during search (more accurate, slower).
+    pub search_use_images: bool,
+    /// macOS notifications on rename / conversion failure.
+    pub notify: bool,
+    /// Record user corrections (restores, manual renames, opened search hits) as SFT data.
+    pub collect_feedback: bool,
+    pub model: ModelConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        Self {
+            watch_dirs: vec![home.join("Desktop"), home.join("Downloads")],
+            recursive: false,
+            auto_rename: true,
+            rename_only_generic_names: true,
+            mode: Mode::Standard,
+            name_language: NameLang::Auto,
+            name_max_chars: 60,
+            date_prefix: true,
+            video_frames: 6,
+            convert_on_extension_change: false,
+            backup_keep_days: 30,
+            store_ocr_text: true,
+            search_rerank_top: 40,
+            search_use_images: true,
+            notify: true,
+            collect_feedback: true,
+            model: ModelConfig::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        let p = config_path();
+        if !p.exists() {
+            let c = Config::default();
+            c.save()?;
+            return Ok(c);
+        }
+        let s = std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
+        let c: Config = toml::from_str(&s).with_context(|| format!("parse {}", p.display()))?;
+        Ok(c)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let p = config_path();
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        let tmp = p.with_extension("toml.tmp");
+        std::fs::write(&tmp, toml::to_string_pretty(self)?)?;
+        std::fs::rename(&tmp, &p)?;
+        Ok(())
+    }
+
+    pub fn active_model(&self) -> &ModelSpec {
+        match self.mode {
+            Mode::Standard => &self.model.standard,
+            Mode::Advanced => &self.model.advanced,
+        }
+    }
+
+    pub fn japanese(&self) -> bool {
+        match self.name_language {
+            NameLang::Ja => true,
+            NameLang::En => false,
+            NameLang::Auto => system_is_japanese(),
+        }
+    }
+
+    /// `namelia config set a.b value` — value is parsed as a TOML literal, falling back to a string.
+    pub fn set_key(&self, key: &str, raw: &str) -> Result<Config> {
+        let mut root = toml::Value::try_from(self)?;
+        let val: toml::Value = toml::from_str::<toml::Table>(&format!("v = {raw}"))
+            .ok()
+            .and_then(|mut t| t.remove("v"))
+            .unwrap_or_else(|| toml::Value::String(raw.to_string()));
+        let parts: Vec<&str> = key.split('.').collect();
+        let mut cur = &mut root;
+        for (i, part) in parts.iter().enumerate() {
+            let tbl = cur.as_table_mut().context("not a table")?;
+            if i == parts.len() - 1 {
+                if !tbl.contains_key(*part) && !matches!(*part, "gguf" | "mmproj" | "threads") {
+                    bail!("unknown key: {key}");
+                }
+                tbl.insert(part.to_string(), val.clone());
+                break;
+            }
+            cur = tbl.get_mut(*part).with_context(|| format!("unknown key: {key}"))?;
+        }
+        let cfg: Config = root.try_into().context("invalid value")?;
+        Ok(cfg)
+    }
+}
+
+fn system_is_japanese() -> bool {
+    static JA: OnceLock<bool> = OnceLock::new();
+    *JA.get_or_init(|| {
+        if let Ok(o) = Command::new("defaults").args(["read", "-g", "AppleLanguages"]).output() {
+            let s = String::from_utf8_lossy(&o.stdout);
+            if let Some(first) = s
+                .lines()
+                .map(|l| l.trim().trim_matches(|c| c == '"' || c == ',' || c == '('))
+                .find(|l| !l.is_empty())
+            {
+                return first.starts_with("ja");
+            }
+        }
+        std::env::var("LANG").map(|l| l.starts_with("ja")).unwrap_or(false)
+    })
+}
+
+pub fn support_dir() -> PathBuf {
+    if let Some(h) = std::env::var_os("NAMELIA_HOME") {
+        let d = PathBuf::from(h);
+        let _ = std::fs::create_dir_all(&d);
+        return d;
+    }
+    let d = dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("Namelia");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+pub fn config_path() -> PathBuf {
+    support_dir().join("config.toml")
+}
+pub fn db_path() -> PathBuf {
+    support_dir().join("namelia.sqlite")
+}
+pub fn backup_dir() -> PathBuf {
+    let d = support_dir().join("backups");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+/// Unix sockets are limited to ~104 bytes, so the socket lives in the (short) per-user temp dir,
+/// keyed by the support dir so separate NAMELIA_HOME instances never collide.
+pub fn socket_path() -> PathBuf {
+    let key = blake3::hash(support_dir().to_string_lossy().as_bytes()).to_hex();
+    let uid = unsafe { libc::getuid() };
+    std::env::temp_dir().join(format!("namelia-{uid}-{}.sock", &key[..8]))
+}
+pub fn log_path(name: &str) -> PathBuf {
+    let d = support_dir().join("logs");
+    let _ = std::fs::create_dir_all(&d);
+    d.join(name)
+}
+
+pub fn is_under_watch(cfg: &Config, p: &Path) -> bool {
+    cfg.watch_dirs.iter().any(|d| {
+        if cfg.recursive {
+            p.starts_with(d)
+        } else {
+            p.parent() == Some(d.as_path())
+        }
+    })
+}

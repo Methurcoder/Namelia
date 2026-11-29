@@ -1,0 +1,206 @@
+//! Resident loop: FSEvents watcher with debounce, idle model unloading, and a local
+//! Unix-socket IPC so the CLI / menu bar share one loaded model.
+use crate::config;
+use crate::core::Core;
+use anyhow::{anyhow, Result};
+use notify::{EventKind, RecursiveMode, Watcher};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const QUIET: Duration = Duration::from_millis(1500);
+
+fn make_watcher(core: &Core, tx: mpsc::Sender<PathBuf>) -> Result<notify::RecommendedWatcher> {
+    let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res {
+            if matches!(ev.kind, EventKind::Access(_)) {
+                return;
+            }
+            for p in ev.paths {
+                let _ = tx.send(p);
+            }
+        }
+    })?;
+    let cfg = core.cfg();
+    for d in &cfg.watch_dirs {
+        if d.is_dir() {
+            let mode = if cfg.recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+            if let Err(e) = w.watch(d, mode) {
+                core.log(format!("cannot watch {}: {e}", d.display()));
+            } else {
+                core.log(format!("watching {}", d.display()));
+            }
+        }
+    }
+    Ok(w)
+}
+
+/// Blocking watch loop (run on a background thread).
+pub fn run_watch_loop(core: Arc<Core>) -> Result<()> {
+    let n = core.scan_baseline()?;
+    core.log(format!("baseline: {n} new existing file(s) recorded (not renamed)"));
+    crate::convert::cleanup_backups(core.cfg().backup_keep_days);
+
+    let (tx, rx) = mpsc::channel::<PathBuf>();
+    let mut watcher = make_watcher(&core, tx.clone())?;
+    // path -> (last event, last size)
+    let mut pending: HashMap<PathBuf, (Instant, u64)> = HashMap::new();
+    let mut last_reap = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(300)) {
+            Ok(p) => {
+                let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                pending.insert(p, (Instant::now(), size));
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(anyhow!("watcher stopped")),
+        }
+        if core.reload.swap(false, Ordering::SeqCst) {
+            drop(watcher);
+            watcher = make_watcher(&core, tx.clone())?;
+            let _ = core.scan_baseline();
+        }
+        let now = Instant::now();
+        let ready: Vec<PathBuf> = pending
+            .iter()
+            .filter(|(_, (t, _))| now.duration_since(*t) >= QUIET)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in ready {
+            let (_, size) = pending.remove(&p).unwrap();
+            let cur = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            if cur != size {
+                pending.insert(p, (Instant::now(), cur)); // still being written
+                continue;
+            }
+            core.on_path_event(&p);
+        }
+        if last_reap.elapsed() > Duration::from_secs(5) {
+            core.model.reap_idle(&core.cfg());
+            last_reap = Instant::now();
+        }
+    }
+}
+
+// ---------------------------------------------------------------- IPC
+
+pub fn handle(core: &Core, req: &Value) -> Value {
+    let r = (|| -> Result<Value> {
+        Ok(match req["cmd"].as_str().unwrap_or("") {
+            "status" => json!({"status": core.status()}),
+            "search" => {
+                let q = req["query"].as_str().unwrap_or("");
+                let n = req["limit"].as_u64().unwrap_or(10) as usize;
+                json!({"hits": core.search(q, n)?})
+            }
+            "name" => {
+                let p = PathBuf::from(req["path"].as_str().unwrap_or(""));
+                let apply = req["apply"].as_bool().unwrap_or(false);
+                let (prop, new) = core.name_file(&p, apply)?;
+                json!({"name": prop.file_name(), "new_path": new, "ctx": prop.ctx})
+            }
+            "opened" => {
+                let shown: Vec<String> = req["shown"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                core.record_open(req["query"].as_str().unwrap_or(""), req["path"].as_str().unwrap_or(""), &shown);
+                json!({})
+            }
+            "pause" => {
+                core.paused.store(true, Ordering::SeqCst);
+                json!({})
+            }
+            "resume" => {
+                core.paused.store(false, Ordering::SeqCst);
+                json!({})
+            }
+            "reload" => {
+                core.reload_cfg()?;
+                core.model.shutdown();
+                json!({})
+            }
+            "log" => json!({"log": *core.log.lock().unwrap()}),
+            other => return Err(anyhow!("unknown command {other}")),
+        })
+    })();
+    match r {
+        Ok(v) => json!({"ok": true, "result": v}),
+        Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
+    }
+}
+
+pub fn run_ipc(core: Arc<Core>) -> Result<()> {
+    let sock = config::socket_path();
+    if UnixStream::connect(&sock).is_ok() {
+        return Err(anyhow!("another namelia daemon is already running"));
+    }
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock)?;
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let core = core.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() {
+                let req: Value = serde_json::from_str(&line).unwrap_or(json!({}));
+                let resp = handle(&core, &req);
+                let mut s = stream;
+                let _ = writeln!(s, "{resp}");
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Send a request to a running daemon (None if no daemon is running).
+pub fn client(req: &Value) -> Option<Result<Value>> {
+    let mut s = UnixStream::connect(config::socket_path()).ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(900)));
+    if writeln!(s, "{req}").is_err() {
+        return None;
+    }
+    let mut line = String::new();
+    if BufReader::new(&s).read_line(&mut line).is_err() {
+        return Some(Err(anyhow!("daemon did not answer")));
+    }
+    let v: Value = match serde_json::from_str(&line) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e.into())),
+    };
+    if v["ok"].as_bool() == Some(true) {
+        Some(Ok(v["result"].clone()))
+    } else {
+        Some(Err(anyhow!("{}", v["error"].as_str().unwrap_or("error"))))
+    }
+}
+
+/// Start the background threads (watcher + IPC) for the resident app.
+pub fn spawn_background(core: Arc<Core>) {
+    let c1 = core.clone();
+    std::thread::Builder::new()
+        .name("watch".into())
+        .spawn(move || {
+            if let Err(e) = run_watch_loop(c1.clone()) {
+                c1.log(format!("watch loop stopped: {e:#}"));
+            }
+        })
+        .unwrap();
+    let c2 = core;
+    std::thread::Builder::new()
+        .name("ipc".into())
+        .spawn(move || {
+            if let Err(e) = run_ipc(c2.clone()) {
+                c2.log(format!("ipc stopped: {e:#}"));
+            }
+        })
+        .unwrap();
+}
