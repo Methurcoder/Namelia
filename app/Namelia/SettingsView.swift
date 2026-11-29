@@ -182,8 +182,8 @@ private struct ModelTab: View {
         Form {
             Section {
                 Picker("モデル", selection: $s.mode) {
-                    Text("標準 — d1-omni-600M（速い・約0.9 GB）").tag("standard")
-                    Text("Advanced — d1-2B（画像の理解が高精度・約1.7 GB）").tag("advanced")
+                    Text("高精度（推奨）— d1-2B（約1.8 GB）").tag("advanced")
+                    Text("軽量 — d1-omni-600M（速い・約0.9 GB、1枚だけを探す検索は苦手）").tag("standard")
                 }
                 .pickerStyle(.radioGroup)
             } footer: {
@@ -195,8 +195,8 @@ private struct ModelTab: View {
                 Stepper("並列処理数: \(s.model.parallel)", value: $s.model.parallel, in: 1...8)
             }
             DisclosureGroup("詳細", isExpanded: $showAdvanced) {
-                TextField("標準モデル（Hugging Face）", text: $s.model.standard.hf)
-                TextField("Advancedモデル（Hugging Face）", text: $s.model.advanced.hf)
+                TextField("軽量モデル（Hugging Face）", text: $s.model.standard.hf)
+                TextField("高精度モデル（Hugging Face）", text: $s.model.advanced.hf)
                 TextField("ローカルGGUF（SFT済みモデルなど）", text: Binding(
                     get: { activeSpec.wrappedValue.gguf ?? "" },
                     set: { activeSpec.wrappedValue.gguf = $0.isEmpty ? nil : $0 }))

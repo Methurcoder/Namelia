@@ -119,7 +119,9 @@ pub fn handle(core: &Core, req: &Value) -> Value {
             "search" => {
                 let q = req["query"].as_str().unwrap_or("");
                 let n = req["limit"].as_u64().unwrap_or(10) as usize;
-                json!({"hits": core.search(q, n)?})
+                let scope = req.get("scope").map(|v| serde_json::from_value(v.clone()))
+                    .transpose()?.unwrap_or_default();
+                json!({"hits": core.search(q, n, &scope)?})
             }
             "name" => {
                 let p = PathBuf::from(req["path"].as_str().unwrap_or(""));

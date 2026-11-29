@@ -11,6 +11,7 @@ mod namer;
 mod ocr;
 mod search;
 mod sft;
+mod video;
 #[cfg(feature = "tray")]
 mod tray;
 
@@ -70,6 +71,12 @@ enum Cmd {
         query: Vec<String>,
         #[arg(short = 'n', long, default_value_t = 10)]
         limit: usize,
+        /// Search indexed files in this folder and its subfolders.
+        #[arg(long)]
+        folder: Option<PathBuf>,
+        /// Restrict the result to images or videos.
+        #[arg(long, value_enum)]
+        media: Option<search::SearchMedia>,
         /// Reveal result N in Finder (records it as positive feedback).
         #[arg(long)]
         open: Option<usize>,
@@ -217,17 +224,19 @@ fn run() -> Result<()> {
                 eprintln!("(dry run — add --apply to rename)");
             }
         }
-        Cmd::Search { query, limit, open, json: as_json } => {
+        Cmd::Search { query, limit, folder, media, open, json: as_json } => {
             let q = query.join(" ");
             if q.trim().is_empty() {
                 bail!("empty query");
             }
             let t = std::time::Instant::now();
-            let (hits, local) = match daemon::client(&json!({"cmd": "search", "query": q, "limit": limit})) {
+            let folder = folder.map(std::fs::canonicalize).transpose()?;
+            let scope = search::SearchScope { folder, media };
+            let (hits, local) = match daemon::client(&json!({"cmd": "search", "query": q, "limit": limit, "scope": scope})) {
                 Some(r) => (serde_json::from_value::<Vec<serde_json::Value>>(r?["hits"].clone())?, None),
                 None => {
                     let core = Core::new()?;
-                    let h = core.search(&q, limit)?;
+                    let h = core.search(&q, limit, &scope)?;
                     (h.iter().map(|x| serde_json::to_value(x).unwrap()).collect(), Some(core))
                 }
             };

@@ -17,6 +17,8 @@ pub struct OcrLine {
     pub height: f32,
     /// Normalised top coordinate (0 = top of image).
     pub top: f32,
+    /// Normalised horizontal centre (0 = left edge of image).
+    pub center_x: f32,
 }
 
 pub fn recognize(path: &Path) -> Result<Vec<OcrLine>> {
@@ -65,6 +67,7 @@ unsafe fn recognize_inner(path: &Path) -> Result<Vec<OcrLine>> {
                     conf: c.confidence(),
                     height: bb.size.height as f32,
                     top: (1.0 - bb.origin.y - bb.size.height) as f32,
+                    center_x: (bb.origin.x + bb.size.width / 2.0) as f32,
                 });
             }
         }

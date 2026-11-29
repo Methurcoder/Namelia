@@ -98,32 +98,43 @@ impl Core {
     pub fn propose(&self, path: &Path) -> Result<(Proposal, String)> {
         let cfg = self.cfg();
         let hash = media::hash_file(path)?;
+        let japanese = cfg.japanese();
         let dup = {
             let db = self.db.lock().unwrap();
             db.by_hash(&hash)?
                 .into_iter()
-                .find(|r| r.path != path && r.naming_ctx.is_some() && r.auto_name.is_some())
+                .filter(|r| r.path != path && r.auto_name.is_some())
+                .find_map(|r| {
+                    let ctx = serde_json::from_str::<NamingCtx>(r.naming_ctx.as_deref()?).ok()?;
+                    (ctx.version == namer::naming_version(&ctx.kind)
+                        && ctx.japanese == japanese
+                        && (ctx.model_used || matches!(ctx.category.as_str(), "chat" | "product_intro")))
+                        .then_some((r, ctx))
+                })
         };
-        if let Some(d) = dup {
-            if let Some(ctx) = serde_json::from_str::<NamingCtx>(d.naming_ctx.as_deref().unwrap()).ok().filter(|c| c.model_used) {
-                let date = d.capture_date.clone();
-                let body = fsutil::sanitize(&ctx.chosen, cfg.name_max_chars.saturating_sub(11).max(8));
-                let stem = match (&date, cfg.date_prefix) {
-                    (Some(dt), true) => format!("{dt}_{body}"),
-                    _ => body,
-                };
-                return Ok((
-                    Proposal {
-                        stem,
-                        ext: ext_of(path).map(|e| e.to_lowercase()),
-                        kind: namer::kind_of(path),
-                        date,
-                        ocr_text: d.ocr_text.clone().unwrap_or_default(),
-                        ctx,
-                    },
-                    hash,
-                ));
-            }
+        if let Some((d, ctx)) = dup {
+            let date = if cfg.date_prefix {
+                d.capture_date.or_else(|| media::capture_date(path))
+            } else {
+                None
+            };
+            let budget = cfg.name_max_chars.saturating_sub(if date.is_some() { 11 } else { 0 }).max(8);
+            let body = fsutil::sanitize(&ctx.chosen, budget);
+            let stem = match &date {
+                Some(dt) => format!("{dt}_{body}"),
+                None => body,
+            };
+            return Ok((
+                Proposal {
+                    stem,
+                    ext: ext_of(path).map(|e| e.to_lowercase()),
+                    kind: namer::kind_of(path),
+                    date,
+                    ocr_text: d.ocr_text.unwrap_or_default(),
+                    ctx,
+                },
+                hash,
+            ));
         }
         let p = namer::analyze(&cfg, &self.model, path)?;
         Ok((p, hash))
@@ -131,6 +142,11 @@ impl Core {
 
     /// Propose (and with `apply`, perform) a rename. Returns the proposal and the new path.
     pub fn name_file(&self, path: &Path, apply: bool) -> Result<(Proposal, Option<PathBuf>)> {
+        self.name_file_opts(path, apply, false)
+    }
+
+    /// `auto`: called by the watcher — content-less files (black videos) keep their name.
+    pub fn name_file_opts(&self, path: &Path, apply: bool, auto: bool) -> Result<(Proposal, Option<PathBuf>)> {
         let cfg = self.cfg();
         let path = path.canonicalize().with_context(|| format!("{}", path.display()))?;
         let row = self.row_for(&path)?;
@@ -146,7 +162,7 @@ impl Core {
                 prop.date.as_deref(),
             )?;
         }
-        if !apply {
+        if !apply || (auto && prop.ctx.blank) {
             return Ok((prop, None));
         }
         let dir = path.parent().context("no parent dir")?;
@@ -443,7 +459,10 @@ impl Core {
             return Ok(());
         }
         let t = std::time::Instant::now();
-        let (_, new) = self.name_file(path, true)?;
+        let (prop, new) = self.name_file_opts(path, true, true)?;
+        if prop.ctx.blank {
+            self.log(format!("{}: no visible content, name kept", name_of(path)));
+        }
         if let Some(new) = new {
             if new != path {
                 self.log(format!("renamed {} -> {} ({:.1}s)", name_of(path), name_of(&new), t.elapsed().as_secs_f32()));
@@ -457,10 +476,10 @@ impl Core {
 
     // ------------------------------------------------------------------ search
 
-    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
+    pub fn search(&self, query: &str, limit: usize, scope: &search::SearchScope) -> Result<Vec<Hit>> {
         let cfg = self.cfg();
         let rows = self.db.lock().unwrap().all_files()?;
-        search::search(&cfg, &self.model, rows, query, limit)
+        search::search(&cfg, &self.model, rows, query, limit, scope)
     }
 
     /// User opened a search hit: positive example (hits ranked above it: weak negatives).

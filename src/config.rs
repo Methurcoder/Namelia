@@ -95,7 +95,7 @@ pub struct Config {
     /// Only auto-rename files whose current name looks machine-generated
     /// (Screenshot…, IMG_1234, スクリーンショット…, UUIDs…). Hand-named files are left alone.
     pub rename_only_generic_names: bool,
-    /// standard = d1-omni-600M, advanced = d1-2B
+    /// advanced = d1-2B (default, accurate), standard = d1-omni-600M (fast, light)
     pub mode: Mode,
     pub name_language: NameLang,
     pub name_max_chars: usize,
@@ -129,7 +129,7 @@ impl Default for Config {
             recursive: false,
             auto_rename: true,
             rename_only_generic_names: true,
-            mode: Mode::Standard,
+            mode: Mode::Advanced,
             name_language: NameLang::Auto,
             name_max_chars: 60,
             date_prefix: true,

@@ -9,9 +9,10 @@ use crate::media::{self, Kind};
 use crate::model::{request, ModelManager, Q};
 use crate::namer;
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -23,6 +24,19 @@ pub struct Hit {
     pub lexical: f32,
     pub kind: String,
     pub date: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMedia {
+    Image,
+    Video,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct SearchScope {
+    pub folder: Option<PathBuf>,
+    pub media: Option<SearchMedia>,
 }
 
 fn norm(s: &str) -> String {
@@ -121,11 +135,29 @@ fn display_stem(r: &FileRow) -> String {
     if re_date { stem[11..].to_string() } else { stem }
 }
 
-pub fn search(cfg: &Config, model: &ModelManager, rows: Vec<FileRow>, query: &str, limit: usize) -> Result<Vec<Hit>> {
-    let hint = kind_hint(query);
+pub fn search(
+    cfg: &Config,
+    model: &ModelManager,
+    rows: Vec<FileRow>,
+    query: &str,
+    limit: usize,
+    scope: &SearchScope,
+) -> Result<Vec<Hit>> {
+    let folder = scope.folder.as_deref().map(std::fs::canonicalize).transpose()?;
+    if folder.as_ref().is_some_and(|path| !path.is_dir()) {
+        anyhow::bail!("search scope must be a folder");
+    }
+    let hint = match scope.media {
+        Some(SearchMedia::Image) => Some(Kind::Image),
+        Some(SearchMedia::Video) => Some(Kind::Video),
+        None => kind_hint(query),
+    };
     let mut cands: Vec<Cand> = rows
         .into_iter()
         .filter(|r| r.path.is_file())
+        .filter(|r| folder.as_ref().is_none_or(|folder| {
+            r.path.starts_with(folder) || r.path.canonicalize().is_ok_and(|p| p.starts_with(folder))
+        }))
         .filter_map(|r| {
             let kind = match r.kind.as_deref() {
                 Some("image") => Kind::Image,

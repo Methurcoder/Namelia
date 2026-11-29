@@ -1,14 +1,63 @@
 import AppKit
 import SwiftUI
 import QuickLookThumbnailing
+import UniformTypeIdentifiers
 
-/// Search / rename windows (AppKit-managed so App Intents and Finder services can open them).
+/// AppKit-managed windows shared by the menu bar, Dock, App Intents, and Finder services.
 @MainActor
 final class Windows {
     static let shared = Windows()
+    private var guideWindow: NSWindow?
+    private var renamePicker: NSOpenPanel?
     private var searchWindow: NSWindow?
     private var renameWindows: [NSWindow] = []
     let searchModel = SearchModel()
+
+    func showGuide() {
+        if guideWindow == nil {
+            let content = NSHostingView(rootView: GuideView(
+                state: .shared,
+                chooseFiles: { [weak self] in self?.chooseFilesToRename(fromGuide: true) },
+                search: { [weak self] in self?.showSearch() },
+                settings: { [weak self] in self?.showSettings() }
+            ))
+            let w = NSWindow(
+                contentRect: NSRect(origin: .zero, size: content.fittingSize),
+                styleMask: [.titled, .closable], backing: .buffered, defer: false
+            )
+            w.title = "Nameliaの使い方"
+            w.isReleasedWhenClosed = false
+            w.contentView = content
+            w.center()
+            guideWindow = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        guideWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    func chooseFilesToRename(fromGuide: Bool = false) {
+        guard renamePicker == nil else { return }
+        let panel = NSOpenPanel()
+        panel.title = "名前を付け直すファイルを選択"
+        panel.prompt = "候補を見る"
+        panel.allowedContentTypes = [.image, .movie]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        renamePicker = panel
+
+        let completion: (NSApplication.ModalResponse) -> Void = { [weak self, weak panel] response in
+            self?.renamePicker = nil
+            if response == .OK, let panel {
+                self?.showRename(panel.urls)
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if fromGuide, let guideWindow, guideWindow.isVisible {
+            panel.beginSheetModal(for: guideWindow, completionHandler: completion)
+        } else {
+            panel.begin(completionHandler: completion)
+        }
+    }
 
     func showSearch(query: String? = nil) {
         if searchWindow == nil {

@@ -47,9 +47,11 @@ pub fn export(db: &Db, out: &Path) -> Result<usize> {
                 if let Some(user) = p["user_name"].as_str() {
                     // Strip a leading date the user kept.
                     let label = regex::Regex::new(r"^\d{4}-\d{2}-\d{2}_").unwrap().replace(user, "").to_string();
-                    if !cands.iter().any(|c| key(c) == key(&label)) {
-                        cands.push(label.clone());
-                    }
+                    let label = cands.iter().find(|c| key(c) == key(&label)).cloned()
+                        .unwrap_or_else(|| {
+                            cands.push(label.clone());
+                            label
+                        });
                     let criteria: serde_json::Map<String, Value> = cands.iter().map(|c| (c.clone(), Value::Null)).collect();
                     writeln!(
                         f,
@@ -63,8 +65,8 @@ pub fn export(db: &Db, out: &Path) -> Result<usize> {
                         })
                     )?;
                     n += 1;
-                    // OCR importance: lines that ended up in the user's name are "main subject".
-                    if !ocr.is_empty() {
+                    // A conversation title describes the screen as a whole.
+                    if ctx["category"] != "chat" && !ocr.is_empty() {
                         let lk = key(&label);
                         let mut qs = serde_json::Map::new();
                         let mut ans = serde_json::Map::new();
@@ -79,6 +81,10 @@ pub fn export(db: &Db, out: &Path) -> Result<usize> {
                             };
                             qs.insert(format!("l{i}"), json!({"type": "score", "instructions": format!("How important is line [{}] \"{l}\" for naming this file?", i + 1), "criteria": ["noise", "minor detail", "useful keyword", "main title or subject"]}));
                             ans.insert(format!("l{i}"), json!(level));
+                        }
+                        // A new title with no matching lines does not establish their importance.
+                        if !ans.values().any(|level| level.as_u64().unwrap_or(0) > 0) {
+                            continue;
                         }
                         let state: String = std::iter::once("Text found in the file by OCR:".to_string())
                             .chain(ocr.iter().enumerate().map(|(i, l)| format!("[{}] {l}", i + 1)))
@@ -117,4 +123,31 @@ pub fn export(db: &Db, out: &Path) -> Result<usize> {
     }
     f.flush()?;
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_semantic_names_without_false_ocr_labels() -> Result<()> {
+        let db = Db::open(Path::new(":memory:"))?;
+        db.add_feedback("naming", &json!({
+            "ctx": {"category": "chat", "ocr": ["ユイ チャット起動"], "candidates": ["チャット", "ユイとのチャット"]},
+            "user_name": "2026-11-23_ユイとの チャット",
+        }))?;
+        db.add_feedback("naming", &json!({
+            "ctx": {"category": "screenshot", "ocr": ["おはよう"], "candidates": ["スクショ", "おはよう"]},
+            "user_name": "チャット",
+        }))?;
+        let out = tempfile::NamedTempFile::new()?;
+        assert_eq!(export(&db, out.path())?, 2);
+        for line in std::fs::read_to_string(out.path())?.lines() {
+            let v: Value = serde_json::from_str(line)?;
+            assert_eq!(v["task"], "naming/choose");
+            let answer = v["answers"]["name"].as_str().unwrap();
+            assert!(v["questions"]["name"]["criteria"].get(answer).is_some());
+        }
+        Ok(())
+    }
 }

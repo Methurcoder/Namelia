@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import CoreServices
 import UserNotifications
 
 @main
@@ -11,7 +12,7 @@ struct NameliaApp: App {
         MenuBarExtra {
             MenuContent().environmentObject(state)
         } label: {
-            Image(systemName: state.paused ? "pause.circle" : "text.below.photo")
+            Image(systemName: state.menuBarIcon).accessibilityLabel("Namelia")
         }
     }
 }
@@ -25,6 +26,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Engine.shared.startDaemon()
         Task { @MainActor in AppState.shared.startPolling() }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }
+    }
+
+    func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool {
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let reason = event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
+        return reason != OSType(keyAELaunchedAsLogInItem) && reason != OSType(keyAELaunchedAsServiceItem)
+    }
+
+    func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool {
+        Windows.shared.showGuide()
+        return true
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        Windows.shared.showGuide()
+        return false
     }
 
     /// namelia://search?q=…  ·  namelia://rename?path=…  ·  namelia://settings
@@ -56,6 +73,7 @@ final class AppState: ObservableObject {
     @Published var paused = false
     @Published var statusLine = "起動中…"
     private var timer: Timer?
+    var menuBarIcon: String { paused ? "pause.circle" : "text.below.photo" }
 
     func startPolling() {
         refresh()
@@ -106,9 +124,11 @@ struct MenuContent: View {
         Divider()
         Button("検索…") { Windows.shared.showSearch() }
             .keyboardShortcut("f")
+        Button("ファイルの名前を付け直す…") { Windows.shared.chooseFilesToRename() }
         Button("直前の変更を元に戻す") { state.undoLast() }
         Toggle("一時停止", isOn: Binding(get: { state.paused }, set: { state.setPaused($0) }))
         Divider()
+        Button("使い方…") { Windows.shared.showGuide() }
         Button("設定…") { Windows.shared.showSettings() }
         .keyboardShortcut(",")
         Button("Nameliaを終了") { NSApp.terminate(nil) }

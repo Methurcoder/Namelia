@@ -24,7 +24,7 @@ fn search_dialog(core: Arc<Core>) {
         return;
     }
     notify("Namelia", &format!("検索中… 「{q}」"));
-    let hits = match core.search(&q, 15) {
+    let hits = match core.search(&q, 15, &crate::search::SearchScope::default()) {
         Ok(h) => h,
         Err(e) => {
             notify("Namelia: search failed", &format!("{e:#}"));

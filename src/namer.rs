@@ -1,5 +1,6 @@
 //! Automatic naming.
 //!
+//! Recognizable chat transcripts use a conversation title. For other images and videos,
 //! d1 is a *decision* model (it scores options, it does not write text), so naming is:
 //!   1. extract OCR lines (Vision) from the image / several video frames,
 //!   2. model: score each OCR line's importance (text-only request)   ┐ run
@@ -40,6 +41,7 @@ pub const CATEGORIES: &[(&str, &str, &str, &str)] = &[
     ("illustration", "illustration", "イラスト", "illustration, artwork, meme or logo / イラスト・ロゴ"),
     ("screen_recording", "screen-recording", "画面収録", "screen recording of a computer or phone / 画面収録"),
     ("game", "game", "ゲーム", "video game / ゲーム画面"),
+    ("product_intro", "product-introduction", "紹介動画", "product announcement, promotional trailer or product introduction / 製品紹介・発表・予告"),
     ("event", "event", "イベント", "event, concert, sports or party / イベント・ライブ・スポーツ"),
     ("other", "photo", "写真", "something else / その他"),
 ];
@@ -53,9 +55,20 @@ pub fn category_label(id: &str, ja: bool) -> String {
         .to_string()
 }
 
+pub fn naming_version(kind: &str) -> u8 {
+    if kind == "video" { 2 } else { 1 }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NamingCtx {
+    #[serde(default)]
+    pub version: u8,
+    #[serde(default)]
+    pub japanese: bool,
     pub kind: String,
+    /// The video showed nothing (black / uniform frames, no text): not auto-renamed.
+    #[serde(default)]
+    pub blank: bool,
     pub ocr: Vec<String>,
     pub ocr_importance: Vec<f32>,
     pub category: String,
@@ -134,11 +147,31 @@ pub struct Visual {
     pub _dir: tempfile::TempDir,
     pub images: Vec<PathBuf>,
     pub ocr: Vec<OcrLine>,
+    video_intro: Option<String>,
+    /// Video only: text seen on many sampled frames (event names, channel watermarks…), with the
+    /// fraction of frames it appears on.
+    persistent: Vec<(String, f32)>,
+    /// Video only: every sampled frame was black / uniform and had no text.
+    blank: bool,
 }
 
 pub fn visual(cfg: &Config, path: &Path, kind: Kind, thumb_max: u32, want_ocr: bool) -> Result<Visual> {
+    visual_inner(cfg, path, kind, thumb_max, want_ocr, false)
+}
+
+fn visual_inner(
+    cfg: &Config,
+    path: &Path,
+    kind: Kind,
+    thumb_max: u32,
+    want_ocr: bool,
+    naming: bool,
+) -> Result<Visual> {
     let dir = tempfile::Builder::new().prefix("namelia").tempdir()?;
     let mut ocr_lines = Vec::new();
+    let mut video_intro = None;
+    let mut persistent = Vec::new();
+    let mut blank = false;
     let images = match kind {
         Kind::Image => {
             let th = dir.path().join("thumb.jpg");
@@ -149,17 +182,52 @@ pub fn visual(cfg: &Config, path: &Path, kind: Kind, thumb_max: u32, want_ocr: b
             vec![th]
         }
         Kind::Video => {
-            let frames = media::video_frames(path, cfg.video_frames.max(1), thumb_max, dir.path())?;
-            if want_ocr {
-                for f in &frames {
-                    ocr_lines.extend(ocr::recognize(f).unwrap_or_default());
+            let count = cfg.video_frames.clamp(1, 16);
+            // Video text (watermarks, lower thirds) is small: read frames at a higher resolution.
+            let frame_max = if naming { thumb_max.max(1920) } else { thumb_max };
+            if let Some(frames) = naming
+                .then(|| crate::video::frames(path, count, frame_max, dir.path()))
+                .and_then(Result::ok)
+            {
+                let mut cards = Vec::new();
+                let mut best = (0, 0.0);
+                for (index, frame) in frames.iter().enumerate() {
+                    let lines = ocr::recognize(&frame.path).unwrap_or_default();
+                    let title_size = lines.iter().filter(|l| centered_title(l)).map(|l| l.height)
+                        .fold(0.0, f32::max);
+                    if title_size > best.1 { best = (index, title_size); }
+                    cards.push((frame.position, lines));
                 }
+                if std::env::var_os("NAMELIA_DEBUG").is_some() {
+                    for (pos, lines) in &cards {
+                        let t: Vec<String> = lines.iter().map(|l| format!("{}({:.3})", l.text, l.height)).collect();
+                        eprintln!("frame {pos:.2}: {}", t.join(" | "));
+                    }
+                }
+                video_intro = intro_title(&cards);
+                persistent = persistent_text(&cards);
+                if std::env::var_os("NAMELIA_DEBUG").is_some() {
+                    eprintln!("persistent: {persistent:?}");
+                }
+                blank = frames.iter().all(|f| f.blank) && cards.iter().all(|(_, l)| l.is_empty());
+                ocr_lines = cards.into_iter().flat_map(|(_, lines)| lines).collect();
+                // Video classification uses one representative image. The OCR evidence still
+                // comes from all selected frames, including the two closing-card windows.
+                let representative = if best.1 > 0.0 { best.0 } else { frames.len() / 2 };
+                vec![frames[representative].path.clone()]
+            } else {
+                let frames = media::video_frames(path, count, thumb_max, dir.path())?;
+                if want_ocr {
+                    for f in &frames {
+                        ocr_lines.extend(ocr::recognize(f).unwrap_or_default());
+                    }
+                }
+                pick_even(&frames, if naming { 1 } else { cfg.model.max_images.max(1) })
             }
-            pick_even(&frames, cfg.model.max_images.max(1))
         }
         _ => bail!("not an image or video"),
     };
-    Ok(Visual { _dir: dir, images, ocr: ocr_lines })
+    Ok(Visual { _dir: dir, images, ocr: ocr_lines, video_intro, persistent, blank })
 }
 
 pub fn pick_even<T: Clone>(v: &[T], k: usize) -> Vec<T> {
@@ -234,9 +302,33 @@ pub fn select_ocr(lines: &[OcrLine], k: usize) -> Vec<(String, f32)> {
     v.into_iter().map(|(t, h)| (t, h / max)).collect()
 }
 
+/// Common OCR repairs: full-width ASCII -> ASCII, "OpenAl" -> "OpenAI" (l/I confusion),
+/// "[2026]" -> "2026", empty brackets dropped.
+pub fn fix_ocr(s: &str) -> String {
+    static RES: OnceLock<[Regex; 3]> = OnceLock::new();
+    let [ai, year, empty] = RES.get_or_init(|| {
+        [
+            Regex::new(r"([A-Za-z])Al\b").unwrap(),
+            Regex::new(r"[\[(]\s*((?:19|20)\d{2})\s*[\])]").unwrap(),
+            Regex::new(r"[\[(]\s*[\])]").unwrap(),
+        ]
+    });
+    let s: String = nfc(s)
+        .chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            _ => c,
+        })
+        .collect();
+    let s = ai.replace_all(&s, "${1}AI");
+    let s = year.replace_all(&s, " $1");
+    let s = empty.replace_all(&s, " ");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn clean_line(s: &str) -> String {
-    let s = nfc(s);
-    let s: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let s = fix_ocr(s);
     let s = s.trim_matches(|c: char| {
         c.is_ascii_punctuation() || "「」『』【】（）・、。：；！？　…—–|".contains(c)
     });
@@ -271,27 +363,368 @@ pub fn ocr_join(lines: &[OcrLine], max_chars: usize) -> String {
     out
 }
 
+fn transcript_speakers(lines: &[OcrLine]) -> Option<[&str; 2]> {
+    static TURN: OnceLock<Regex> = OnceLock::new();
+    let turn = TURN.get_or_init(|| {
+        Regex::new(r"^([\p{L}][\p{L}\p{N}_-]{0,15})\s*[>＞]\s*[^>＞\s]").unwrap()
+    });
+    let turns: Vec<_> = lines.iter().enumerate()
+        .filter(|(_, line)| line.conf >= 0.3)
+        .filter_map(|(i, line)| {
+            let speaker = turn.captures(line.text.trim())?.get(1)?.as_str();
+            let log_levels = ["trace", "debug", "info", "warn", "warning", "error", "fatal"];
+            (!log_levels.iter().any(|level| speaker.eq_ignore_ascii_case(level)))
+                .then_some((i, speaker))
+        })
+        .collect();
+    turns.windows(4).find_map(|t| {
+        let [(_, a), (_, b), (_, c), (_, d)] = [t[0], t[1], t[2], t[3]];
+        // OCR can return a wrapped message as a separate line.
+        let adjacent = t.windows(2).all(|pair| pair[1].0 - pair[0].0 <= 2);
+        (adjacent && a != b && a == c && b == d).then_some([a, b])
+    })
+}
+
+fn has_chat_layout(lines: &[OcrLine]) -> bool {
+    let composer_labels = [
+        "message", "textmessage", "imessage", "typeamessage", "sendamessage",
+        "メッセージ", "メッセージを入力", "メッセージを送信",
+    ];
+    let Some(composer) = lines.iter().find(|line| {
+        line.top >= 0.7 && line.conf >= 0.3
+            && composer_labels.contains(&norm_key(&line.text).as_str())
+    }) else {
+        return false;
+    };
+    let mut messages: Vec<_> = lines.iter()
+        .filter(|line| line.conf >= 0.3 && (0.1..composer.top - 0.02).contains(&line.top))
+        .filter_map(|line| match line.center_x {
+            x if x < 0.42 => Some((line.top, line.height, false)),
+            x if x > 0.58 => Some((line.top, line.height, true)),
+            _ => None,
+        })
+        .collect();
+    messages.sort_by(|a, b| a.0.total_cmp(&b.0));
+    messages.windows(4).any(|turns| {
+        turns.windows(2).all(|pair| {
+            let [(top, height, right), (next_top, _, next_right)] = [pair[0], pair[1]];
+            right != next_right && next_top - top >= height * 0.75
+        })
+    })
+}
+
+fn name_chat(ctx: &mut NamingCtx, speakers: Option<[&str; 2]>, ja: bool) {
+    let generic = category_label("chat", ja);
+    let is_self = |speaker: &str| {
+        ["you", "me", "user", "human", "きみ", "あなた", "自分", "ユーザー"]
+            .iter().any(|role| speaker.eq_ignore_ascii_case(role))
+    };
+    let is_role = |speaker: &str| {
+        ["ai", "bot", "assistant", "アシスタント"].iter().any(|role| speaker.eq_ignore_ascii_case(role))
+    };
+    let participant = speakers.and_then(|[a, b]| match (is_self(a), is_self(b)) {
+        (true, false) if !is_role(b) => Some(b),
+        (false, true) if !is_role(a) => Some(a),
+        _ => None,
+    });
+    ctx.category = "chat".into();
+    ctx.candidates.clear();
+    if let Some(name) = participant {
+        ctx.candidates.push(if ja { format!("{name}とのチャット") } else { format!("chat with {name}") });
+    }
+    ctx.candidates.push(generic);
+    ctx.chosen = ctx.candidates[0].clone();
+    ctx.candidate_p.clear();
+}
+
+fn centered_title(line: &OcrLine) -> bool {
+    line.conf >= 0.3
+        && (0.28..0.72).contains(&line.center_x)
+        && (0.18..0.76).contains(&line.top)
+        && line.height >= 0.015
+        && line.text.chars().count() <= 40
+}
+
+fn intro_title(frames: &[(f64, Vec<OcrLine>)]) -> Option<String> {
+    static RELEASE: OnceLock<Regex> = OnceLock::new();
+    let release = RELEASE.get_or_init(|| {
+        Regex::new(r"^[\p{L}][\p{L}\p{N} -]{1,32} [vV]?\d{1,3}(?:\.\d{1,3}){1,2}$").unwrap()
+    });
+    let titles: Vec<_> = frames.iter().filter_map(|(position, lines)| {
+        // Crowded screens and subtitle lines are weak evidence of an announcement.
+        let mut visible = lines.iter().filter(|l| {
+            l.conf >= 0.3 && l.height >= 0.012 && (0.10..0.88).contains(&l.top)
+        });
+        let line = visible.next()?;
+        if visible.next().is_some() || !centered_title(line) { return None; }
+        Some((*position, clean_line(&line.text)))
+    }).collect();
+    titles.iter().rev().find_map(|(position, title)| {
+        let has_intro_copy = titles.iter().any(|(p, copy)| {
+            let copy = copy.to_lowercase();
+            *p < *position && (["discover", "introducing", "meet", "coming soon"]
+                .iter().any(|phrase| copy == *phrase || copy.strip_prefix(phrase).is_some_and(|after| after.starts_with(' ')))
+                || ["新登場", "製品紹介", "近日公開"].iter().any(|phrase| copy.contains(phrase)))
+        });
+        (*position >= 0.57 && release.is_match(title) && has_intro_copy).then(|| title.clone())
+    })
+}
+
+fn dice(a: &str, b: &str) -> f32 {
+    let bg = |s: &str| -> std::collections::HashSet<(char, char)> {
+        let c: Vec<char> = s.chars().collect();
+        c.windows(2).map(|w| (w[0], w[1])).collect()
+    };
+    let (x, y) = (bg(a), bg(b));
+    if x.is_empty() || y.is_empty() {
+        return if a == b { 1.0 } else { 0.0 };
+    }
+    2.0 * x.intersection(&y).count() as f32 / (x.len() + y.len()) as f32
+}
+
+/// Text that recurs across sampled frames (fuzzy-matched, OCR varies from frame to frame).
+/// A watermark or event logo on most frames says more about the whole video than one big caption.
+fn persistent_text(frames: &[(f64, Vec<OcrLine>)]) -> Vec<(String, f32)> {
+    // (key, variants with weight, frames seen)
+    let mut clusters: Vec<(String, Vec<(String, f32)>, std::collections::BTreeSet<usize>)> = Vec::new();
+    for (i, (_, lines)) in frames.iter().enumerate() {
+        for l in lines.iter().filter(|l| l.conf >= 0.3) {
+            let text = clean_line(&l.text);
+            let key = norm_key(&text);
+            if key.chars().count() < 4 {
+                continue;
+            }
+            let w = l.conf * l.height;
+            match clusters.iter_mut().find(|c| dice(&c.0, &key) >= 0.55 || c.0.contains(&key) || key.contains(&c.0)) {
+                Some(c) => {
+                    c.2.insert(i);
+                    c.1.push((text, w));
+                    if key.len() > c.0.len() {
+                        c.0 = key;
+                    }
+                }
+                None => clusters.push((key, vec![(text, w)], [i].into_iter().collect())),
+            }
+        }
+    }
+    let n = frames.len().max(1) as f32;
+    let mut out: Vec<(String, f32)> = clusters
+        .into_iter()
+        .filter(|c| c.2.len() >= 2 && c.2.len() as f32 / n >= 0.3)
+        .map(|c| (consensus(&c.1), c.2.len() as f32 / n))
+        .collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
+}
+
+/// Pick the reading the OCR passes agree on. Each word is supported by the (size-weighted)
+/// readings containing it — a large title card counts more than a tiny watermark — and weakly
+/// supported words (OCR slips such as "OpenAf") cost. A year seen on several frames is appended.
+fn consensus(variants: &[(String, f32)]) -> String {
+    let words = |v: &str| -> Vec<String> { v.split_whitespace().map(|w| w.to_lowercase()).collect() };
+    let wmax = variants.iter().map(|v| v.1).fold(1e-6, f32::max);
+    let mut support: HashMap<String, f32> = HashMap::new();
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for (v, w) in variants {
+        let mut seen = std::collections::HashSet::new();
+        for word in words(v) {
+            if seen.insert(word.clone()) {
+                *support.entry(word.clone()).or_default() += w / wmax;
+                *count.entry(word).or_default() += 1;
+            }
+        }
+    }
+    let smax = support.values().cloned().fold(1e-6, f32::max);
+    let score = |v: &str| -> f32 {
+        words(v).iter().map(|w| if support[w] < 0.25 * smax { -0.5 } else { support[w] }).sum()
+    };
+    let mut best = variants
+        .iter()
+        .map(|v| &v.0)
+        .max_by(|a, b| score(a).total_cmp(&score(b)).then(a.len().cmp(&b.len())))
+        .cloned()
+        .unwrap_or_default();
+    // Words in front of the reading that only ever came out as fragments ("nAI", "OpenAf"):
+    // stitch two overlapping fragments back together ("OpenAI").
+    if let Some(anchor) = best.split_whitespace().next().map(str::to_lowercase) {
+        let mut pre: Vec<String> = variants
+            .iter()
+            .filter_map(|(v, _)| {
+                let ws: Vec<&str> = v.split_whitespace().collect();
+                let i = ws.iter().position(|w| w.to_lowercase() == anchor)?;
+                (i > 0).then(|| ws[i - 1].to_string())
+            })
+            .collect();
+        pre.sort();
+        pre.dedup();
+        let merged = pre.iter().enumerate().find_map(|(i, a)| {
+            pre.iter().skip(i + 1).find_map(|b| stitch(a, b).or_else(|| stitch(b, a)))
+        });
+        if let Some(m) = merged {
+            best = format!("{m} {best}");
+        }
+    }
+    if !has_year(&best) {
+        if let Some((y, _)) = count.iter().filter(|(w, k)| **k >= 2 && w.len() == 4 && has_year(w)).max_by_key(|(_, k)| **k) {
+            best = format!("{best} {y}");
+        }
+    }
+    best
+}
+
+/// "OpenAf" + "nAI" -> "OpenAI": the head of `a` (its last character may be misread) overlaps
+/// the start of `b` by at least two characters.
+fn stitch(a: &str, b: &str) -> Option<String> {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.len() < 3 || b.len() < 2 {
+        return None;
+    }
+    let head = &a[..a.len() - 1];
+    (2..=head.len().min(b.len() - 1)).rev().find_map(|k| {
+        (head[head.len() - k..] == b[..k]).then(|| {
+            let s: String = head.iter().chain(b[k..].iter()).collect();
+            s
+        })
+    })
+    .filter(|s| s.chars().count() > a.len().max(b.len()) - 1)
+}
+
+/// Event / conference / show names: these name a video better than the person on stage.
+pub fn is_event_name(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(devday|dev day|conference|conf\b|summit|keynote|expo|festival|\bfest\b|forum|meetup|hackathon|symposium|wwdc|\bces\b|\bi/o\b|world tour|\blive\b|\btour\b|awards?\b|championship|grand prix|showcase|launch event|カンファレンス|サミット|基調講演|発表会|説明会|展示会|フェス|祭|ライブ|コンサート|大会|選手権|授賞式|イベント|勉強会|セミナー|講演会|公演|ツアー|ショーケース|EXPO)",
+        )
+        .unwrap()
+    })
+    .is_match(text)
+}
+
+fn has_year(text: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b(19|20)\d{2}\b").unwrap()).is_match(text)
+}
+
+/// "Firstname Lastname" (Latin) or "姓 名" (kanji with a space) — a speaker / performer caption.
+pub fn is_person_name(text: &str) -> bool {
+    static RE: OnceLock<[Regex; 2]> = OnceLock::new();
+    let [latin, kanji] = RE.get_or_init(|| {
+        [
+            Regex::new(r"^[A-Z][a-z'’\-]+(?: [A-Z]\.)?(?: [A-Z][a-z'’\-]+){1,2}$").unwrap(),
+            Regex::new(r"^\p{Han}{1,4} \p{Han}{1,4}$").unwrap(),
+        ]
+    });
+    let t = text.trim();
+    (latin.is_match(t) || kanji.is_match(t)) && !is_event_name(t) && !has_year(t)
+}
+
+/// What the original (machine-generated) name says the file is, e.g. 「画面収録 …」.
+fn category_from_name(path: &Path, kind: Kind) -> Option<&'static str> {
+    let stem = crate::fsutil::stem_of(path).to_lowercase();
+    if kind == Kind::Video
+        && ["画面収録", "画面録画", "screen recording", "スクリーンレコーディング", "screenrecording"]
+            .iter()
+            .any(|k| stem.contains(k))
+    {
+        return Some("screen_recording");
+    }
+    if kind == Kind::Image && ["screenshot", "screen shot", "スクリーンショット", "cleanshot"].iter().any(|k| stem.contains(k)) {
+        return Some("screenshot");
+    }
+    None
+}
+
+/// Category label, with a video-appropriate word for "other".
+fn kind_label(id: &str, kind: Kind, ja: bool) -> String {
+    if id == "other" && kind == Kind::Video {
+        return if ja { "動画".into() } else { "video".into() };
+    }
+    category_label(id, ja)
+}
+
+/// Hints derived from the file itself, used to steer naming.
+struct Hints {
+    event: Option<String>,
+    person: Option<String>,
+    name_category: Option<&'static str>,
+}
+
 pub fn analyze(cfg: &Config, model: &ModelManager, path: &Path) -> Result<Proposal> {
     let kind = kind_of(path);
     if !matches!(kind, Kind::Image | Kind::Video) {
         bail!("unsupported file type: {}", path.display());
     }
     let ja = cfg.japanese();
-    let vis = visual(cfg, path, kind, 768, true)?;
-    let scored_lines = select_ocr(&vis.ocr, 8);
+    let vis = visual_inner(cfg, path, kind, 768, true, true)?;
+    let mut scored_lines = select_ocr(&vis.ocr, 8);
+    // Video: lines that persist across frames weigh more.
+    if kind == Kind::Video && !vis.persistent.is_empty() {
+        for (line, h) in scored_lines.iter_mut() {
+            let key = norm_key(line);
+            if let Some((_, p)) = vis.persistent.iter().find(|(t, _)| dice(&norm_key(t), &key) >= 0.6) {
+                *h *= 1.0 + p;
+            }
+        }
+        for (t, p) in &vis.persistent {
+            if !scored_lines.iter().any(|(l, _)| dice(&norm_key(l), &norm_key(t)) >= 0.6) {
+                scored_lines.push((t.clone(), 0.5 * (1.0 + p)));
+            }
+        }
+        let max = scored_lines.iter().map(|x| x.1).fold(1e-6, f32::max);
+        scored_lines.iter_mut().for_each(|x| x.1 /= max);
+        scored_lines.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored_lines.truncate(8);
+    }
+    let event = if kind == Kind::Video {
+        vis.persistent
+            .iter()
+            .map(|(t, p)| (t, *p))
+            .chain(scored_lines.iter().map(|(t, _)| (t, 0.0)))
+            .find(|(t, p)| is_event_name(t) || (has_year(t) && *p >= 0.3))
+            .map(|(t, _)| t.clone())
+    } else {
+        None
+    };
+    let person = event.as_ref().and_then(|_| {
+        scored_lines.iter().find(|(t, h)| *h >= 0.4 && is_person_name(t)).map(|(t, _)| t.clone())
+    });
+    let hints = Hints { event, person, name_category: category_from_name(path, kind) };
     let lines: Vec<String> = scored_lines.iter().map(|x| x.0.clone()).collect();
-    let files: Vec<String> = vis.images.iter().filter_map(|p| media::data_url_jpeg(p).ok()).collect();
     let date = if cfg.date_prefix { media::capture_date(path) } else { None };
     let ext = crate::fsutil::ext_of(path).map(|e| e.to_lowercase());
 
     let mut ctx = NamingCtx {
+        version: naming_version(kind.as_str()),
+        japanese: ja,
         kind: kind.as_str().into(),
         ocr: lines.clone(),
         model: cfg.active_model().gguf.as_ref().map(|p| p.display().to_string()).unwrap_or(cfg.active_model().hf.clone()),
         ..Default::default()
     };
 
-    let res = decide(cfg, model, kind, &scored_lines, &files, ja, &mut ctx);
+    let speakers = (kind == Kind::Image).then(|| transcript_speakers(&vis.ocr)).flatten();
+    let res = if vis.blank {
+        // Nothing to see: keep what the original name says (画面収録 / 動画), never guess content.
+        ctx.blank = true;
+        ctx.category = hints.name_category.unwrap_or("other").into();
+        ctx.chosen = kind_label(&ctx.category, kind, ja);
+        ctx.candidates = vec![ctx.chosen.clone()];
+        Ok(())
+    } else if let Some(title) = vis.video_intro {
+        ctx.category = "product_intro".into();
+        let label = category_label(&ctx.category, ja);
+        ctx.chosen = format!("{title} {label}");
+        ctx.candidates = vec![ctx.chosen.clone(), title];
+        Ok(())
+    } else if speakers.is_some() || (kind == Kind::Image && has_chat_layout(&vis.ocr)) {
+        name_chat(&mut ctx, speakers, ja);
+        Ok(())
+    } else {
+        let files: Vec<String> = vis.images.iter().filter_map(|p| media::data_url_jpeg(p).ok()).collect();
+        decide(cfg, model, kind, &scored_lines, &files, ja, &hints, &mut ctx)
+    };
     if let Err(e) = res {
         // Model unavailable: heuristic fallback (only when there is text to go on).
         ctx.error = Some(format!("{e:#}"));
@@ -300,13 +733,17 @@ pub fn analyze(cfg: &Config, model: &ModelManager, path: &Path) -> Result<Propos
             return Err(e.context("model unavailable and no OCR text for a fallback name"));
         };
         ctx.category = if kind == Kind::Video { "screen_recording".into() } else { "screenshot".into() };
-        ctx.chosen = first.clone();
+        ctx.chosen = match (&hints.event, &hints.person) {
+            (Some(e), Some(p)) => format!("{e} {p}"),
+            (Some(e), None) => e.clone(),
+            _ => first.clone(),
+        };
         ctx.candidates = vec![first.clone()];
     }
 
     let budget = cfg.name_max_chars.saturating_sub(if date.is_some() { 11 } else { 0 }).max(8);
     let body = sanitize(&ctx.chosen, budget);
-    let body = if body.is_empty() { category_label(&ctx.category, ja) } else { body };
+    let body = if body.is_empty() { kind_label(&ctx.category, kind, ja) } else { body };
     let stem = match &date {
         Some(d) => format!("{d}_{body}"),
         None => body,
@@ -337,6 +774,7 @@ fn decide(
     lines: &[(String, f32)],
     files: &[String],
     ja: bool,
+    hints: &Hints,
     ctx: &mut NamingCtx,
 ) -> Result<()> {
     // --- step 2: OCR importance (text) and category (vision), concurrently.
@@ -346,16 +784,31 @@ fn decide(
     let text_heavy = text_chars >= 16 && lines.len() >= 2;
     let cats: Vec<(String, Option<String>)> = CATEGORIES
         .iter()
-        .filter(|c| kind == Kind::Video || c.0 != "screen_recording")
-        .filter(|c| !text_heavy || TEXTUAL.contains(&c.0))
+        // 「紹介動画」 only comes from the explicit title-card heuristic, never from the model's guess.
+        .filter(|c| c.0 != "product_intro")
+        .filter(|c| match kind {
+            Kind::Video => c.0 != "screenshot",
+            _ => c.0 != "screen_recording",
+        })
+        .filter(|c| !text_heavy || TEXTUAL.contains(&c.0)
+            || matches!(c.0, "screen_recording" | "product_intro"))
         .map(|c| (c.0.to_string(), Some(c.3.to_string())))
         .collect();
+    let (cat_state, cat_question) = if kind == Kind::Video {
+        (
+            json!(format!("Text from sampled video frames: {}", lines.iter().map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>().join(" | "))),
+            "What does this video mainly show? Classify its content. / この動画の主な内容は何ですか？",
+        )
+    } else {
+        (serde_json::Value::Null, "What does this image mainly show? / この画像は主に何を写していますか？")
+    };
     let cat_req = request(
-        serde_json::Value::Null,
+        cat_state,
         files,
         vec![(
             "category".into(),
-            Q::Choice("What does this image mainly show? / この画像は主に何を写していますか？".into(), cats),
+            Q::Choice(cat_question.into(), cats),
         )],
     );
     let ocr_req = (lines.len() >= 2).then(|| {
@@ -378,10 +831,24 @@ fn decide(
         (c, h.map(|h| h.join().unwrap()))
     });
     let cat_ans = cat_ans?;
-    let (cat, cat_p, cat_probs) = cat_ans.choice("category").unwrap_or(("other".into(), 0.0, vec![]));
+    let (mut cat, mut cat_p, cat_probs) = cat_ans.choice("category").unwrap_or(("other".into(), 0.0, vec![]));
+    // The original name ("画面収録 …", "Screenshot …") is good evidence when the model is unsure.
+    if let Some(nc) = hints.name_category {
+        if cat != nc && (cat_p < 0.5 || cat == "other") {
+            cat = nc.to_string();
+            cat_p = 0.5;
+        }
+    }
+    if hints.event.is_some() {
+        cat = "event".into();
+    }
     ctx.category = cat.clone();
     ctx.category_p = cat_p as f32;
     ctx.model_used = true;
+    if kind == Kind::Image && cat == "chat" && cat_p >= 0.6 {
+        name_chat(ctx, None, ja);
+        return Ok(());
+    }
 
     // Fuse heuristic (font size, position) with the model's title probabilities.
     let mut fused: Vec<(String, f32)> = lines.to_vec();
@@ -406,7 +873,7 @@ fn decide(
         .collect();
 
     // --- step 3: candidates with a prior.
-    let cat_l = category_label(&cat, ja);
+    let cat_l = kind_label(&cat, kind, ja);
     let textual = TEXTUAL.contains(&cat.as_str());
     let max = cfg.name_max_chars.saturating_sub(11).max(8);
     let mut cands: Vec<(String, f32)> = Vec::new();
@@ -424,7 +891,17 @@ fn decide(
     let cat_conf = cat_p as f32;
     // A category prefix only helps for confident, visual categories ("料理_…", "地図_…").
     let prefix_ok = !textual && cat != "other" && cat_conf >= 0.6;
+    if let Some(ev) = &hints.event {
+        // Events: the event name first, then the speaker / performer (「OpenAI DevDay 2026 Sam Altman」).
+        if let Some(p) = &hints.person {
+            push(format!("{ev} {p}"), 3.0);
+        }
+        push(ev.clone(), 2.5);
+    }
     if let Some((k1, s1)) = key.first() {
+        if cat == "product_intro" {
+            push(format!("{k1} {cat_l}"), 1.4 * s1);
+        }
         push(k1.to_string(), *s1);
         if let Some((k2, s2)) = key.get(1) {
             push(format!("{k1} {k2}"), 0.7 * s1.min(*s2));
@@ -439,13 +916,13 @@ fn decide(
         push(cat_l.clone(), 0.6 + 0.4 * cat_conf);
         if let Some((c2, p2)) = cat_probs.get(1) {
             if *p2 > 0.2 {
-                push(category_label(c2, ja), 0.3 + 0.4 * *p2 as f32);
+                push(kind_label(c2, kind, ja), 0.3 + 0.4 * *p2 as f32);
             }
         }
     }
-    // Shorter names are preferred.
+    // Shorter names are preferred (event + person names are allowed to be long).
     for c in cands.iter_mut() {
-        if c.0.chars().count() > 28 {
+        if c.0.chars().count() > 28 && c.1 < 2.0 {
             c.1 *= 0.7;
         }
     }
@@ -453,9 +930,11 @@ fn decide(
     cands.truncate(6);
     ctx.candidates = cands.iter().map(|c| c.0.clone()).collect();
 
-    if cands.len() == 1 {
+    // A single candidate, or an event name (a rule, not a guess): no model vote needed.
+    if cands.len() == 1 || hints.event.is_some() {
         ctx.chosen = cands[0].0.clone();
-        ctx.candidate_p = vec![1.0];
+        let top = cands[0].1.max(1e-6);
+        ctx.candidate_p = cands.iter().map(|c| c.1 / top).collect();
         return Ok(());
     }
 
@@ -469,7 +948,7 @@ fn decide(
     }
     let req = request(
         json!(state),
-        files,
+        if kind == Kind::Video { &[] } else { files },
         vec![(
             "name".into(),
             Q::Choice(
@@ -527,7 +1006,7 @@ pub fn with_image_fallback(
 mod tests {
     use super::*;
     fn l(t: &str, h: f32) -> OcrLine {
-        OcrLine { text: t.into(), conf: 0.9, height: h, top: 0.5 }
+        OcrLine { text: t.into(), conf: 0.9, height: h, top: 0.5, center_x: 0.5 }
     }
     #[test]
     fn select() {
@@ -543,8 +1022,96 @@ mod tests {
         assert_eq!(m.len(), 1);
     }
     #[test]
+    fn ocr_repairs_and_event_rules() {
+        assert_eq!(fix_ocr("OpenAl DevDay［2026］"), "OpenAI DevDay 2026");
+        assert_eq!(fix_ocr("OpenAl DevDay［］"), "OpenAI DevDay");
+        assert!(is_event_name("OpenAI DevDay 2026"));
+        assert!(is_event_name("新製品発表会"));
+        assert!(!is_event_name("Sam Altman"));
+        assert!(is_person_name("Sam Altman"));
+        assert!(is_person_name("田中 太郎"));
+        assert!(!is_person_name("OpenAI DevDay 2026"));
+        assert!(!is_person_name("会議メモ"));
+        let f = |texts: &[&str]| texts.iter().map(|t| l(t, 0.03)).collect::<Vec<_>>();
+        let frames = vec![
+            (0.1, f(&["OpenAI DevDay 2026"])),
+            (0.4, f(&["TAI DevDay 2026"])),
+            (0.7, f(&["Sam Altman", "OpenAl DevDay［2026］"])),
+            (0.9, f(&["Sam Altman", "OpenAfDevDay 2026"])),
+        ];
+        let p = persistent_text(&frames);
+        assert_eq!(p[0].0, "OpenAI DevDay 2026", "{p:?}");
+        assert!(p[0].1 >= 0.75);
+        // Title card (large) + two small watermark readings.
+        let v = [("OpenAI DevDay".to_string(), 0.1), ("DevDay 2026".to_string(), 0.03), ("nAI DevDay 2026".to_string(), 0.03)];
+        assert_eq!(consensus(&v), "OpenAI DevDay 2026");
+        assert_eq!(stitch("OpenAf", "nAI").as_deref(), Some("OpenAI"));
+        let w = [("DevDay 2026".to_string(), 0.1), ("nAI DevDay 2026".to_string(), 0.03), ("OpenAf DevDay 2026".to_string(), 0.03)];
+        assert_eq!(consensus(&w), "OpenAI DevDay 2026");
+        assert_eq!(stitch("Hello", "World"), None);
+    }
+
+    #[test]
     fn even() {
         assert_eq!(pick_even(&[0, 1, 2, 3, 4, 5, 6, 7], 4), vec![1, 3, 5, 7]);
         assert_eq!(pick_even(&[0, 1], 4), vec![0, 1]);
+    }
+
+    #[test]
+    fn names_transcript_after_the_conversation() {
+        let lines = [
+            l("KeyboardInterrupt", 0.05),
+            l("きみ＞今日の予定は？", 0.03),
+            l("ユイ>午後に図書館へ行くよ。", 0.03),
+            l("（続きの行）", 0.03),
+            l("きみ＞一緒に行ってもいい？", 0.03),
+            l("ユイ>もちろん。", 0.03),
+            l("きみ＞", 0.03),
+        ];
+        let speakers = transcript_speakers(&lines).unwrap();
+        let mut ctx = NamingCtx::default();
+        name_chat(&mut ctx, Some(speakers), true);
+        assert_eq!(ctx.candidates, ["ユイとのチャット", "チャット"]);
+        assert_eq!(ctx.chosen, "ユイとのチャット");
+        name_chat(&mut ctx, Some(speakers), false);
+        assert_eq!(ctx.chosen, "chat with ユイ");
+        name_chat(&mut ctx, Some(["user", "assistant"]), true);
+        assert_eq!(ctx.candidates, ["チャット"]);
+        assert!(transcript_speakers(&lines[..4]).is_none());
+        assert!(transcript_speakers(&[
+            l("INFO > Start job", 0.03), l("WARN > Retry", 0.03),
+            l("INFO > Start job", 0.03), l("WARN > Retry", 0.03),
+        ]).is_none());
+    }
+
+    #[test]
+    fn pairs_promo_copy_with_a_late_product_card() {
+        let card = |text| vec![l(text, 0.04)];
+        let sequence = vec![
+            (0.6, card("Discover")),
+            (0.74, card("Acme Studio 2.5")),
+            (0.86, card("Acme")),
+        ];
+        assert_eq!(intro_title(&sequence).as_deref(), Some("Acme Studio 2.5"));
+        assert_eq!(intro_title(&sequence[1..]), None);
+        assert_eq!(intro_title(&[(0.4, card("Discover")), (0.5, card("Acme Studio 2.5"))]), None);
+    }
+
+    #[test]
+    fn detects_bubbles_above_a_message_composer() {
+        let line = |text, top, center_x| OcrLine { top, center_x, ..l(text, 0.03) };
+        let bubbles = [
+            line("Are you ready?", 0.23, 0.24),
+            line("Almost there.", 0.35, 0.76),
+            line("See you at the station.", 0.47, 0.25),
+            line("Great!", 0.58, 0.82),
+            line("メッセージを入力", 0.88, 0.17),
+        ];
+        assert!(has_chat_layout(&bubbles));
+        assert!(!has_chat_layout(&bubbles[..4]));
+        let mut table = bubbles;
+        table[1].top = table[0].top;
+        table[3].top = table[2].top;
+        assert!(!has_chat_layout(&table));
     }
 }

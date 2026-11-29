@@ -30,6 +30,11 @@ libc = "0.2"
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-vision = "0.3"
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["AVAsset", "AVAssetImageGenerator", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFString", "CFURL"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["CMTime"] }
+objc2-image-io = { version = "0.3", default-features = false, features = ["CGImageDestination", "objc2-core-graphics"] }
 tray-icon = { version = "0.25", optional = true }
 tao = { version = "0.37", optional = true }
 
