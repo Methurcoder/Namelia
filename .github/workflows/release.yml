@@ -1,8 +1,8 @@
 name: release
 
+# Run by hand (Actions › release › Run workflow). Releases are published with locally
+# tested builds; a tag push alone does not touch an existing release.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 env:

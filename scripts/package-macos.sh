@@ -29,6 +29,6 @@ if [ "$name" = Namelia-macOS ]; then
   xcrun stapler validate "$app"
 fi
 
-ditto -c -k --keepParent "$app" "$staging/$name.zip"
+ditto -c -k --norsrc --noextattr --noqtn --keepParent "$app" "$staging/$name.zip"
 mv -f "$staging/$name.zip" "dist/$name.zip"
 ls -lh "dist/$name.zip"
