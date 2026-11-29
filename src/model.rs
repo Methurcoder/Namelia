@@ -4,7 +4,8 @@ use crate::config::{log_path, support_dir, Config};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::net::TcpListener;
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Child, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -106,20 +107,39 @@ fn pid_file() -> std::path::PathBuf {
 
 fn kill_stale() {
     if let Ok(s) = std::fs::read_to_string(pid_file()) {
-        if let Ok(pid) = s.trim().parse::<i32>() {
-            let comm = Command::new("/bin/ps")
-                .args(["-p", &pid.to_string(), "-o", "comm="])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                .unwrap_or_default();
-            if comm.contains("llama-server") {
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
+        if let Ok(pid) = s.trim().parse::<u32>() {
+            if crate::platform::process_name(pid).is_some_and(|n| n.contains("llama-server")) {
+                crate::platform::terminate(pid);
             }
         }
         let _ = std::fs::remove_file(pid_file());
     }
+}
+
+/// The llama-server binary: an explicit path, one bundled next to the app (Windows zip:
+/// `llama\llama-server.exe`), PATH, or Homebrew's location (GUI apps get a minimal PATH).
+pub fn llama_server_path(cfg: &Config) -> std::path::PathBuf {
+    let configured = std::path::PathBuf::from(&cfg.model.llama_server);
+    if configured.is_absolute() {
+        return configured;
+    }
+    let exe = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+    if let Some(dir) = crate::platform::exe_dir() {
+        for p in [dir.join("llama").join(exe), dir.join(exe)] {
+            if p.is_file() {
+                return p;
+            }
+        }
+    }
+    if let Some(p) = crate::platform::which(&cfg.model.llama_server) {
+        return p;
+    }
+    for p in ["/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server"] {
+        if Path::new(p).is_file() {
+            return p.into();
+        }
+    }
+    configured
 }
 
 fn free_port() -> Result<u16> {
@@ -171,7 +191,7 @@ impl ModelManager {
         let spec = cfg.active_model();
         let slots = cfg.model.parallel.max(1);
         let ctx = cfg.model.ctx_per_slot.max(2048);
-        let mut cmd = Command::new(&cfg.model.llama_server);
+        let mut cmd = crate::platform::command(llama_server_path(cfg));
         cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()]);
         match &spec.gguf {
             Some(g) => {
@@ -205,8 +225,9 @@ impl ModelManager {
             .stderr(log);
         let mut child = cmd.spawn().with_context(|| {
             format!(
-                "could not start `{}` — install llama.cpp >= v1.0.0 (`brew install llama.cpp`)",
-                cfg.model.llama_server
+                "could not start `{}` — {}",
+                llama_server_path(cfg).display(),
+                if cfg!(windows) { "reinstall Namelia (llama\\llama-server.exe is missing)" } else { "install llama.cpp >= v1.0.0 (`brew install llama.cpp`)" }
             )
         })?;
         let _ = std::fs::write(pid_file(), child.id().to_string());
@@ -292,9 +313,8 @@ impl ModelManager {
 
     pub fn shutdown(&self) {
         if let Some(mut s) = self.server.lock().unwrap().take() {
-            unsafe {
-                libc::kill(s.child.id() as i32, libc::SIGTERM);
-            }
+            #[cfg(unix)]
+            crate::platform::terminate(s.child.id());
             let t = Instant::now();
             while t.elapsed() < Duration::from_secs(3) {
                 if let Ok(Some(_)) = s.child.try_wait() {

@@ -1,13 +1,12 @@
 //! Resident loop: FSEvents watcher with debounce, idle model unloading, and a local
-//! Unix-socket IPC so the CLI / menu bar share one loaded model.
-use crate::config;
+//! local IPC (Unix socket on macOS, token-guarded localhost TCP on Windows) so the CLI and the
+//! desktop UI share one loaded model.
 use crate::core::Core;
 use anyhow::{anyhow, Result};
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -88,7 +87,7 @@ pub fn run_watch_loop(core: Arc<Core>) -> Result<()> {
         }
         // Started by Namelia.app: exit together with it (even if it was force-quit).
         if let Some(ppid) = parent_pid() {
-            if unsafe { libc::kill(ppid, 0) } != 0 {
+            if !crate::platform::process_alive(ppid as u32) {
                 core.log("parent app exited; stopping");
                 core.model.shutdown();
                 std::process::exit(0);
@@ -151,6 +150,12 @@ pub fn handle(core: &Core, req: &Value) -> Value {
                 json!({})
             }
             "log" => json!({"log": *core.log.lock().unwrap()}),
+            "ui" => {
+                if !core.send_ui(req.clone()) {
+                    return Err(anyhow!("no desktop UI in this engine"));
+                }
+                json!({})
+            }
             other => return Err(anyhow!("unknown command {other}")),
         })
     })();
@@ -170,13 +175,67 @@ pub fn name_json(cfg: &crate::config::Config, prop: &crate::namer::Proposal, new
     })
 }
 
-pub fn run_ipc(core: Arc<Core>) -> Result<()> {
-    let sock = config::socket_path();
-    if UnixStream::connect(&sock).is_ok() {
-        return Err(anyhow!("another namelia daemon is already running"));
+#[cfg(unix)]
+mod transport {
+    use anyhow::{anyhow, Result};
+    pub use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
+
+    pub fn listen() -> Result<Listener> {
+        let sock = crate::config::socket_path();
+        if Stream::connect(&sock).is_ok() {
+            return Err(anyhow!("another namelia daemon is already running"));
+        }
+        let _ = std::fs::remove_file(&sock);
+        Ok(Listener::bind(&sock)?)
     }
-    let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock)?;
+    pub fn connect() -> Option<(Stream, String)> {
+        Some((Stream::connect(crate::config::socket_path()).ok()?, String::new()))
+    }
+    pub fn authorized(_req: &serde_json::Value) -> bool {
+        true // the socket lives in the user's private temp dir
+    }
+}
+
+#[cfg(windows)]
+mod transport {
+    use anyhow::{anyhow, Result};
+    pub use std::net::{TcpListener as Listener, TcpStream as Stream};
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    static TOKEN: OnceLock<String> = OnceLock::new();
+
+    fn info_path() -> std::path::PathBuf {
+        crate::config::support_dir().join("ipc.json")
+    }
+    fn read_info() -> Option<(u16, String)> {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(info_path()).ok()?).ok()?;
+        Some((v["port"].as_u64()? as u16, v["token"].as_str()?.to_string()))
+    }
+    pub fn listen() -> Result<Listener> {
+        if connect().is_some() {
+            return Err(anyhow!("another namelia engine is already running"));
+        }
+        let l = Listener::bind("127.0.0.1:0")?;
+        let port = l.local_addr()?.port();
+        let seed = format!("{:?}{}{port}", std::time::SystemTime::now(), std::process::id());
+        let token = blake3::hash(seed.as_bytes()).to_hex()[..32].to_string();
+        std::fs::write(info_path(), serde_json::json!({"port": port, "token": token, "pid": std::process::id()}).to_string())?;
+        let _ = TOKEN.set(token);
+        Ok(l)
+    }
+    pub fn connect() -> Option<(Stream, String)> {
+        let (port, token) = read_info()?;
+        let s = Stream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(400)).ok()?;
+        Some((s, token))
+    }
+    pub fn authorized(req: &serde_json::Value) -> bool {
+        TOKEN.get().is_some_and(|t| req["token"].as_str() == Some(t.as_str()))
+    }
+}
+
+pub fn run_ipc(core: Arc<Core>) -> Result<()> {
+    let listener = transport::listen()?;
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let core = core.clone();
@@ -185,7 +244,11 @@ pub fn run_ipc(core: Arc<Core>) -> Result<()> {
             let mut line = String::new();
             if reader.read_line(&mut line).is_ok() {
                 let req: Value = serde_json::from_str(&line).unwrap_or(json!({}));
-                let resp = handle(&core, &req);
+                let resp = if transport::authorized(&req) {
+                    handle(&core, &req)
+                } else {
+                    json!({"ok": false, "error": "unauthorized"})
+                };
                 let mut s = stream;
                 let _ = writeln!(s, "{resp}");
             }
@@ -194,10 +257,19 @@ pub fn run_ipc(core: Arc<Core>) -> Result<()> {
     Ok(())
 }
 
+/// Is a resident engine reachable?
+pub fn running() -> bool {
+    transport::connect().is_some()
+}
+
 /// Send a request to a running daemon (None if no daemon is running).
 pub fn client(req: &Value) -> Option<Result<Value>> {
-    let mut s = UnixStream::connect(config::socket_path()).ok()?;
+    let (mut s, token) = transport::connect()?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(900)));
+    let mut req = req.clone();
+    if !token.is_empty() {
+        req["token"] = json!(token);
+    }
     if writeln!(s, "{req}").is_err() {
         return None;
     }

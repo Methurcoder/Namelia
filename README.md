@@ -1,8 +1,8 @@
 # Namelia
 
-macOS 常駐の **完全ローカル** な画像・動画の自動命名＆自然文検索アプリです。
-エンジンは Rust、画面（メニューバー・設定・検索・Finder 連携・Spotlight）は Swift で書かれています。
-推論は LiquidAI の decision model **d1-omni-600M**（標準）／ **d1-2B**（Advanced）を llama.cpp で実行します。
+macOS / Windows で常駐する、**完全ローカル** な画像・動画の自動命名＆自然文検索アプリです。
+エンジンは Rust です。画面は macOS では Swift（メニューバー・設定・検索・Finder 連携・Spotlight）、Windows では Rust の egui（タスクトレイ・設定・検索・エクスプローラー連携）で書かれています。
+推論は LiquidAI の decision model **d1-2B**（既定・高精度）／ **d1-omni-600M**（軽量）を llama.cpp で実行します。
 
 ## 必要なもの
 
@@ -14,7 +14,32 @@ brew install llama.cpp ffmpeg   # llama.cpp は v1.0.0 以上（/v1/systemone �
 - サムネイル／画像変換は `sips`（標準搭載）、動画のフレーム抽出・変換は `ffmpeg`
 - モデルは初回のみ Hugging Face から取得（600M: 約 670 MB、2B: 約 1.3 GB）。以降はネット不要
 
-## ビルドとインストール
+## Windows
+
+`Namelia-Windows-x64.zip` を展開して `Namelia.exe` を開くだけで使えます（インストーラーなし）。
+
+- llama.cpp の CPU ビルドを同梱しています。GPU は使わず **RAM だけ** で動きます（d1-2B 使用中は約 2 GB）。4 GB VRAM の機械でもそのまま使えます。設定の「モデル」で GPU を使うようにもできます。
+- OCR は Windows.Media.Ocr、動画のフレームは Windows の Media Foundation を使います。ffmpeg は動画の形式変換をするときだけ必要です。
+- 初回起動時に、エクスプローラーの右クリック（「Nameliaで名前を付ける…」「Nameliaで元の名前に戻す」）と `namelia://` を登録します（HKCU のみで、管理者権限は不要です）。
+- Ctrl + Alt + N で検索画面を開きます（Spotlight の代わり）。
+- 監視フォルダの既定値は、デスクトップ、ダウンロード、ピクチャ\Screenshots、ビデオ\Screen Recordings です。
+- `namelia-cli.exe` はコマンドライン版です。NTFS は大文字小文字を区別しないため、`Namelia.exe` と名前を分けています。
+
+## 開発
+
+```bash
+cargo test --features gui                       # 単体テスト
+cargo run --features gui --bin namelia-gui      # Windows 版の画面を macOS で動かす（開発用）
+brew install mingw-w64                          # Windows 向けクロスビルドの準備
+scripts/package-windows.sh                      # dist/Namelia-Windows-x64.zip
+scripts/package-macos.sh                        # dist/Namelia-macOS.zip
+```
+
+タグ `v*` を push すると、`.github/workflows/release.yml` が Windows（MSVC）と macOS でテストとビルドを行い、2つの zip を下書きリリースに添付します。
+
+開発中は環境変数 `NAMELIA_HOME` で設定と DB を別のフォルダに分けてください。分けないと、実際に使っている設定のまま監視が始まります。
+
+## macOS でのビルドとインストール
 
 ```bash
 scripts/build-app.sh --install   # Namelia.app をビルドして /Applications に入れる（Xcode が必要）
@@ -29,7 +54,7 @@ open /Applications/Namelia.app
 |---|---|
 | Dock / Finder からアプリを開く | 使い方の案内、ファイルを選んで名前を付け直す、検索、設定 |
 | メニューバーのアイコン | 状態の表示、検索、ファイルの名前を付け直す、直前の変更を元に戻す、一時停止、使い方、設定、終了 |
-| 設定ウィンドウ | 監視フォルダ、自動命名、名前の言語と日付、モデル（標準 / Advanced）、形式変換（既定オフ）、検索、学習データ、ログイン時に起動 |
+| 設定ウィンドウ | 監視フォルダ、自動命名、名前の言語と日付、モデル（高精度 d1-2B / 軽量 d1-omni-600M）、形式変換（既定オフ）、検索、学習データ、ログイン時に起動 |
 | Finder で右クリック | 「Nameliaで名前を付ける…」（AI の候補から選ぶか自分で入力）、「Nameliaで元の名前に戻す」 |
 | Spotlight | 「Nameliaで検索」アクションを選び、検索内容を入力 |
 | ショートカット.app / Siri | 「Nameliaで検索」「Nameliaで名前を付ける」 |

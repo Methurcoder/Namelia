@@ -1,0 +1,163 @@
+//! macOS: Vision OCR, AVFoundation frames, sips thumbnails, Spotlight dates, AppleScript notices.
+use super::command;
+use anyhow::{bail, Result};
+use std::path::Path;
+use std::process::Stdio;
+
+pub use crate::ocr::recognize as ocr;
+
+/// Naming frame sampler (AVFoundation).
+pub fn sample_video(src: &Path, count: usize, max: u32, dir: &Path) -> Result<Vec<crate::video::Frame>> {
+    crate::video::frames(src, count, max, dir)
+}
+
+/// JPEG thumbnail with the longest side <= `max` (built-in `sips`, handles HEIC/WebP/AVIF/RAW…).
+pub fn thumbnail(src: &Path, max: u32, out: &Path) -> Result<()> {
+    let o = command("/usr/bin/sips")
+        .args(["-s", "format", "jpeg", "-s", "formatOptions", "80", "-Z"])
+        .arg(max.to_string())
+        .arg(src)
+        .arg("--out")
+        .arg(out)
+        .stdin(Stdio::null())
+        .output()?;
+    if !o.status.success() || !out.exists() {
+        // e.g. formats sips cannot read: try the portable decoder.
+        return crate::imaging::thumbnail(src, max, out)
+            .map_err(|e| anyhow::anyhow!("sips: {}; {e}", String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(())
+}
+
+/// One poster frame through QuickLook (fallback when ffmpeg / AVFoundation fail).
+pub fn poster_frame(src: &Path, max: u32, dir: &Path) -> Result<Option<std::path::PathBuf>> {
+    let st = command("/usr/bin/qlmanage")
+        .args(["-t", "-s"])
+        .arg(max.to_string())
+        .arg("-o")
+        .arg(dir)
+        .arg(src)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !st.success() {
+        bail!("qlmanage failed");
+    }
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let p = e.path();
+        if p.extension().map(|x| x == "png").unwrap_or(false) {
+            let jpg = dir.join("frame_ql.jpg");
+            thumbnail(&p, max, &jpg)?;
+            return Ok(Some(jpg));
+        }
+    }
+    Ok(None)
+}
+
+/// Capture date from Spotlight (photos/videos keep their shooting date there).
+pub fn capture_date_native(path: &Path) -> Option<String> {
+    use chrono::{DateTime, Local};
+    let o = command("/usr/bin/mdls")
+        .args(["-raw", "-name", "kMDItemContentCreationDate"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    DateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S %z")
+        .ok()
+        .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d").to_string())
+}
+
+/// (device, inode, birth time)
+pub fn file_identity(p: &Path) -> std::io::Result<(u64, u64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(p)?;
+    let bt = m
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    Ok((m.dev(), m.ino(), bt))
+}
+
+/// Rename that fails with `AlreadyExists` instead of replacing (renamex_np RENAME_EXCL).
+pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let a = CString::new(from.as_os_str().as_bytes())?;
+    let b = CString::new(to.as_os_str().as_bytes())?;
+    if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn applescript_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+pub fn notify(title: &str, body: &str) {
+    let script = format!("display notification {} with title {}", applescript_str(body), applescript_str(title));
+    let _ = command("/usr/bin/osascript")
+        .args(["-e", &script])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+pub fn osascript(script: &str) -> Option<String> {
+    let o = command("/usr/bin/osascript").args(["-e", script]).output().ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&o.stdout).trim_end().to_string())
+}
+
+pub fn as_str(s: &str) -> String {
+    applescript_str(s)
+}
+
+pub fn system_is_japanese() -> bool {
+    if let Ok(o) = command("defaults").args(["read", "-g", "AppleLanguages"]).output() {
+        let s = String::from_utf8_lossy(&o.stdout);
+        if let Some(first) = s
+            .lines()
+            .map(|l| l.trim().trim_matches(|c| c == '"' || c == ',' || c == '('))
+            .find(|l| !l.is_empty())
+        {
+            return first.starts_with("ja");
+        }
+    }
+    std::env::var("LANG").map(|l| l.starts_with("ja")).unwrap_or(false)
+}
+
+pub fn process_alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+pub fn process_name(pid: u32) -> Option<String> {
+    let o = command("/bin/ps").args(["-p", &pid.to_string(), "-o", "comm="]).output().ok()?;
+    Some(String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Ask a process to exit (SIGTERM).
+pub fn terminate(pid: u32) {
+    unsafe {
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+}
+
+pub fn reveal(path: &Path) {
+    let _ = command("/usr/bin/open").arg("-R").arg(path).spawn();
+}
+
+pub fn open(path: &Path) {
+    let _ = command("/usr/bin/open").arg(path).spawn();
+}
+
+pub fn open_text(path: &Path) {
+    let _ = command("/usr/bin/open").arg("-t").arg(path).spawn();
+}

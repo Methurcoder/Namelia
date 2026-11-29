@@ -1,13 +1,26 @@
 [package]
 name = "namelia"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "macOS resident app: local AI auto-naming and natural-language search for images & videos (LiquidAI d1 decision models)"
+description = "Resident app for macOS & Windows: local AI auto-naming and natural-language search for images & videos (LiquidAI d1 decision models)"
 license = "MIT"
+default-run = "namelia"
 
 [features]
 default = ["tray"]
+# macOS: legacy Rust menu-bar (the Swift app is the main UI there).
 tray = ["dep:tray-icon", "dep:tao"]
+# Desktop UI (tray + windows) — the Windows app; also runs on macOS for development.
+gui = ["dep:eframe", "dep:egui_extras", "dep:tray-icon", "dep:rfd", "dep:global-hotkey"]
+
+[[bin]]
+name = "namelia"
+path = "src/main.rs"
+
+[[bin]]
+name = "namelia-gui"
+path = "src/bin/namelia-gui.rs"
+required-features = ["gui"]
 
 [dependencies]
 anyhow = "1"
@@ -27,6 +40,15 @@ unicode-normalization = "0.1"
 regex = "1"
 tempfile = "3"
 libc = "0.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
+kamadak-exif = "0.6"
+eframe = { version = "0.37", optional = true, default-features = false, features = ["default_fonts", "glow"] }
+egui_extras = { version = "0.37", optional = true, default-features = false, features = ["image"] }
+rfd = { version = "0.18", optional = true }
+global-hotkey = { version = "0.10", optional = true }
+tray-icon = { version = "0.25", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-vision = "0.3"
@@ -35,8 +57,20 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
 objc2-core-media = { version = "0.3", default-features = false, features = ["CMTime"] }
 objc2-image-io = { version = "0.3", default-features = false, features = ["CGImageDestination", "objc2-core-graphics"] }
-tray-icon = { version = "0.25", optional = true }
 tao = { version = "0.37", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr",
+  "Media_Editing", "Media_MediaProperties", "Storage", "Storage_Streams", "Storage_FileProperties",
+  "System_UserProfile", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading",
+  "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+winreg = "0.56"
+notify-rust = "4"
+
+[build-dependencies]
+embed-resource = "3"
 
 [profile.release]
 opt-level = 3

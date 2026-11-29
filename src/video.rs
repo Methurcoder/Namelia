@@ -1,18 +1,7 @@
-//! Bounded sampling for video naming. Decode a few near-seek frames through AVFoundation and
-//! keep one distinct, legible frame per time window. Reserve more windows for closing cards.
-use anyhow::{bail, Context, Result};
-use objc2::{rc::{autoreleasepool, Retained}, AnyThread};
-use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
-use objc2_core_foundation::{CFString, CFURL, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImage};
-use objc2_core_media::CMTime;
-use objc2_foundation::{NSString, NSURL};
-use objc2_image_io::CGImageDestination;
+//! Bounded sampling for video naming. macOS decodes a few near-seek frames through AVFoundation
+//! and keeps one distinct, legible frame per time window, reserving more windows for closing cards.
+//! Windows uses Media Foundation (see platform::windows).
 use std::path::{Path, PathBuf};
-
-const WIDTH: usize = 96;
-const HEIGHT: usize = 64;
-type Preview = [u8; WIDTH * HEIGHT];
 
 pub struct Frame {
     pub path: PathBuf,
@@ -21,6 +10,35 @@ pub struct Frame {
     pub blank: bool,
 }
 
+/// Sample `count` frames for naming (JPEGs in `dir`).
+pub fn frames(src: &Path, count: usize, max: u32, dir: &Path) -> anyhow::Result<Vec<Frame>> {
+    #[cfg(target_os = "macos")]
+    {
+        av::frames(src, count, max, dir)
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::sample_video(src, count, max, dir)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod av {
+use super::Frame;
+use anyhow::{bail, Context, Result};
+use objc2::{rc::{autoreleasepool, Retained}, AnyThread};
+use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
+use objc2_core_foundation::{CFString, CFURL, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImage};
+use objc2_core_media::CMTime;
+use objc2_foundation::{NSString, NSURL};
+use objc2_image_io::CGImageDestination;
+use std::path::Path;
+
+const WIDTH: usize = 96;
+const HEIGHT: usize = 64;
+type Preview = [u8; WIDTH * HEIGHT];
+
 fn is_blank(p: &Preview) -> bool {
     let n = p.len() as f32;
     let mean = p.iter().map(|&x| x as f32).sum::<f32>() / n;
@@ -28,7 +46,7 @@ fn is_blank(p: &Preview) -> bool {
     var.sqrt() < 4.0 || (mean < 18.0 && var.sqrt() < 8.0)
 }
 
-pub fn frames(src: &Path, count: usize, max: u32, dir: &Path) -> Result<Vec<Frame>> {
+pub(super) fn frames(src: &Path, count: usize, max: u32, dir: &Path) -> Result<Vec<Frame>> {
     // This runs on the engine's worker thread. Both methods are available on supported macOS
     // versions. Keep a bounded synchronous path so files that fail can use the ffmpeg fallback.
     autoreleasepool(|_| unsafe { sample(src, count.clamp(1, 16), max, dir) })
@@ -136,4 +154,6 @@ fn write_jpeg(image: &CGImage, path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
 }

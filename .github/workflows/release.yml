@@ -1,0 +1,73 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  LLAMA_TAG: b12844   # llama.cpp build with /v1/systemone
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --release --features gui
+      - name: Build
+        run: cargo build --release --features gui --bins
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = "dist/Namelia-Windows-x64"
+          New-Item -ItemType Directory -Force "$out/llama" | Out-Null
+          Copy-Item target/release/namelia-gui.exe "$out/Namelia.exe"
+          Copy-Item target/release/namelia.exe "$out/namelia-cli.exe"
+          $zip = "llama.zip"
+          Invoke-WebRequest "https://github.com/ggml-org/llama.cpp/releases/download/$env:LLAMA_TAG/llama-$env:LLAMA_TAG-bin-win-cpu-x64.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath "$out/llama" -Force
+          Get-ChildItem "$out/llama/*.exe" | Where-Object { $_.Name -ne "llama-server.exe" } | Remove-Item
+          Get-ChildItem "$out/llama/llama-*-impl.dll" | Where-Object { $_.Name -ne "llama-server-impl.dll" } | Remove-Item
+          Copy-Item packaging/THIRD_PARTY_NOTICES.txt "$out/THIRD_PARTY_NOTICES.txt"
+          Copy-Item packaging/README-Windows.txt "$out/README.txt"
+          if (Test-Path LICENSE) { Copy-Item LICENSE "$out/LICENSE.txt" }
+          Compress-Archive -Path $out -DestinationPath dist/Namelia-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/Namelia-Windows-x64.zip
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --release
+      - name: Package
+        run: scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/Namelia-macOS.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          body_path: packaging/RELEASE_NOTES.md
+          files: |
+            dist/windows/Namelia-Windows-x64.zip
+            dist/macos/Namelia-macOS.zip

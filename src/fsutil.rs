@@ -1,12 +1,8 @@
 //! Filename utilities: sanitising, collision-free targets, atomic no-overwrite renames,
-//! machine-generated-name detection and macOS notifications.
+//! machine-generated-name detection and notifications.
 use anyhow::{bail, Result};
 use regex::Regex;
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
@@ -40,11 +36,24 @@ pub fn sanitize(s: &str, max: usize) -> String {
         .to_string()
 }
 
-pub fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-        _ => false,
+/// Canonical absolute path without Windows' `\\?\` verbatim prefix (so it matches watcher paths).
+pub fn canon(p: &Path) -> std::io::Result<PathBuf> {
+    let c = std::fs::canonicalize(p)?;
+    #[cfg(windows)]
+    {
+        let s = c.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if !rest.starts_with("UNC\\") {
+                return Ok(PathBuf::from(rest));
+            }
+            return Ok(PathBuf::from(format!(r"\\{}", &rest[4..])));
+        }
     }
+    Ok(c)
+}
+
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    crate::platform::same_file(a, b)
 }
 
 /// `dir/stem.ext`, or `dir/stem_2.ext`, `_3`… when taken by another file (case-insensitive FS aware).
@@ -70,24 +79,20 @@ pub fn unique_path(dir: &Path, stem: &str, ext: Option<&str>, current: Option<&P
     mk(10_000 + std::process::id() as usize)
 }
 
-/// Rename without ever overwriting an existing file (renamex_np RENAME_EXCL).
+/// Rename without ever overwriting an existing file.
 pub fn rename_excl(from: &Path, to: &Path) -> Result<()> {
     if from == to {
         return Ok(());
     }
-    let a = CString::new(from.as_os_str().as_bytes())?;
-    let b = CString::new(to.as_os_str().as_bytes())?;
-    let r = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
-    if r == 0 {
-        return Ok(());
+    match crate::platform::rename_no_replace(from, to) {
+        Ok(()) => Ok(()),
+        // Case-only rename on a case-insensitive volume: target "exists" but is the same file.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && same_file(from, to) => {
+            std::fs::rename(from, to)?;
+            Ok(())
+        }
+        Err(e) => bail!("rename {} -> {}: {e}", from.display(), to.display()),
     }
-    let err = std::io::Error::last_os_error();
-    // Case-only rename on a case-insensitive volume: target "exists" but is the same file.
-    if err.raw_os_error() == Some(libc::EEXIST) && same_file(from, to) {
-        std::fs::rename(from, to)?;
-        return Ok(());
-    }
-    bail!("rename {} -> {}: {err}", from.display(), to.display())
 }
 
 pub fn ext_of(p: &Path) -> Option<String> {
@@ -151,35 +156,8 @@ pub fn is_generic_name(stem: &str) -> bool {
     false
 }
 
-fn applescript_str(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
 pub fn notify(title: &str, body: &str) {
-    let script = format!(
-        "display notification {} with title {}",
-        applescript_str(body),
-        applescript_str(title)
-    );
-    let _ = Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-}
-
-#[cfg_attr(not(feature = "tray"), allow(dead_code))]
-pub fn osascript(script: &str) -> Option<String> {
-    let o = Command::new("/usr/bin/osascript").args(["-e", script]).output().ok()?;
-    if !o.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&o.stdout).trim_end().to_string())
-}
-
-#[cfg_attr(not(feature = "tray"), allow(dead_code))]
-pub fn as_str(s: &str) -> String {
-    applescript_str(s)
+    crate::platform::notify(title, body);
 }
 
 #[cfg(test)]

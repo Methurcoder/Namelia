@@ -2,7 +2,8 @@
 use crate::config::{config_path, Mode};
 use crate::core::Core;
 use crate::daemon;
-use crate::fsutil::{as_str, notify, osascript};
+use crate::fsutil::notify;
+use crate::platform::{as_str, osascript};
 use anyhow::Result;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;

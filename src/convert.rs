@@ -11,6 +11,7 @@ use crate::fsutil::{ext_of, name_of, rename_excl, stem_of, unique_path};
 use crate::media::{self, has_tool};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
+use crate::platform::command;
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +143,7 @@ fn ffmpeg(args: &[&str], src: &Path, extra: &[&str], out: &Path) -> Result<()> {
     if !has_tool("ffmpeg") {
         bail!("ffmpeg is required for this conversion (brew install ffmpeg)");
     }
-    run(Command::new("ffmpeg")
+    run(command("ffmpeg")
         .args(["-v", "error", "-nostdin", "-y"])
         .args(args)
         .arg("-i")
@@ -151,9 +152,20 @@ fn ffmpeg(args: &[&str], src: &Path, extra: &[&str], out: &Path) -> Result<()> {
         .arg(out))
 }
 
+/// Portable encoder (image crate): JPEG, PNG, GIF, BMP, TIFF, lossless WebP.
+fn portable(src: &Path, to: Fmt, out: &Path) -> Result<()> {
+    crate::imaging::convert(src, to.ext(), out)
+}
+
+#[cfg(windows)]
+fn sips(src: &Path, to: Fmt, out: &Path) -> Result<()> {
+    portable(src, to, out)
+}
+
+#[cfg(target_os = "macos")]
 fn sips(src: &Path, to: Fmt, out: &Path) -> Result<()> {
     let name = to.sips_name().context("sips cannot write this format")?;
-    let mut cmd = Command::new("/usr/bin/sips");
+    let mut cmd = command("/usr/bin/sips");
     cmd.args(["-s", "format", name]);
     if matches!(to, Fmt::Jpeg | Fmt::Heic) {
         cmd.args(["-s", "formatOptions", "90"]);
@@ -166,8 +178,15 @@ pub fn transcode(src: &Path, from: Fmt, to: Fmt, out: &Path) -> Result<()> {
     use Domain::*;
     match (from.domain(), to.domain()) {
         (Image, Image) => {
-            if to.sips_name().is_some() && !(from == Fmt::Gif && to == Fmt::Gif) {
+            let native = if cfg!(windows) {
+                matches!(to, Fmt::Jpeg | Fmt::Png | Fmt::Gif | Fmt::Bmp | Fmt::Tiff | Fmt::Webp)
+            } else {
+                to.sips_name().is_some()
+            };
+            if native && !(from == Fmt::Gif && to == Fmt::Gif) {
                 sips(src, to, out)
+            } else if to == Fmt::Webp && portable(src, to, out).is_ok() {
+                Ok(())
             } else {
                 // WebP / AVIF output: ffmpeg; go through PNG if ffmpeg cannot decode the source (e.g. HEIC).
                 let extra: &[&str] = match to {
@@ -246,13 +265,18 @@ pub fn verify(out: &Path, to: Fmt, src: &Path) -> Result<()> {
     }
     match to.domain() {
         Domain::Image => {
-            let o = Command::new("/usr/bin/sips").args(["-g", "pixelWidth"]).arg(out).output()?;
-            let s = String::from_utf8_lossy(&o.stdout);
-            if !o.status.success() || !s.contains("pixelWidth") {
-                // sips may not read WebP/AVIF on every macOS: fall back to ffprobe.
-                if !(has_tool("ffprobe") && probe_ok(out)) {
-                    bail!("output image does not decode");
-                }
+            let native_ok = if cfg!(target_os = "macos") {
+                command("/usr/bin/sips")
+                    .args(["-g", "pixelWidth"])
+                    .arg(out)
+                    .output()
+                    .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("pixelWidth"))
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if !native_ok && !crate::imaging::decodes(out) && !(has_tool("ffprobe") && probe_ok(out)) {
+                bail!("output image does not decode");
             }
         }
         Domain::Video | Domain::Audio => {
@@ -270,7 +294,7 @@ pub fn verify(out: &Path, to: Fmt, src: &Path) -> Result<()> {
 }
 
 fn probe_ok(p: &Path) -> bool {
-    Command::new("ffprobe")
+    command("ffprobe")
         .args(["-v", "error", "-show_entries", "stream=width", "-of", "csv=p=0"])
         .arg(p)
         .output()

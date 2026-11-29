@@ -1,0 +1,382 @@
+//! Windows: Windows.Media.Ocr, Windows.Media.Editing frames, portable thumbnails,
+//! NTFS file ids, toast notifications, Explorer / URL / login-item integration (HKCU only).
+use super::command;
+use crate::ocr::OcrLine;
+use anyhow::{anyhow, bail, Context, Result};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use windows::core::{Interface, HSTRING, PCWSTR};
+use windows::Foundation::TimeSpan;
+use windows::Globalization::Language;
+use windows::Graphics::Imaging::{
+    BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
+    ColorManagementMode, ExifOrientationMode, SoftwareBitmap,
+};
+use windows::Media::Editing::{MediaClip, MediaComposition, VideoFramePrecision};
+use windows::Media::Ocr::OcrEngine;
+use windows::Storage::Streams::{DataReader, IRandomAccessStream};
+use windows::Storage::{FileAccessMode, StorageFile};
+
+/// WinRT wants a plain absolute path (no `\\?\` prefix).
+fn winrt_path(p: &Path) -> Result<HSTRING> {
+    let abs = std::path::absolute(p)?;
+    let s = abs.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    Ok(HSTRING::from(s))
+}
+
+fn open_stream(p: &Path) -> Result<IRandomAccessStream> {
+    let file = StorageFile::GetFileFromPathAsync(&winrt_path(p)?)?.join()?;
+    Ok(file.OpenAsync(FileAccessMode::Read)?.join()?)
+}
+
+fn decode_bitmap(stream: &IRandomAccessStream, max_side: u32) -> Result<SoftwareBitmap> {
+    let decoder = BitmapDecoder::CreateAsync(stream)?.join()?;
+    let (w, h) = (decoder.OrientedPixelWidth()?, decoder.OrientedPixelHeight()?);
+    let t = BitmapTransform::new()?;
+    if w.max(h) > max_side {
+        let s = max_side as f64 / w.max(h) as f64;
+        t.SetScaledWidth(((w as f64 * s) as u32).max(1))?;
+        t.SetScaledHeight(((h as f64 * s) as u32).max(1))?;
+        t.SetInterpolationMode(BitmapInterpolationMode::Fant)?;
+    }
+    Ok(decoder
+        .GetSoftwareBitmapTransformedAsync(
+            BitmapPixelFormat::Bgra8,
+            BitmapAlphaMode::Premultiplied,
+            &t,
+            ExifOrientationMode::RespectExifOrientation,
+            ColorManagementMode::DoNotColorManage,
+        )?
+        .join()?)
+}
+
+// ------------------------------------------------------------------ OCR
+
+fn engines() -> Vec<OcrEngine> {
+    let mut v = Vec::new();
+    // Japanese first (it also reads Latin text); then the user's profile languages.
+    if let Ok(lang) = Language::CreateLanguage(&HSTRING::from("ja")) {
+        if OcrEngine::IsLanguageSupported(&lang).unwrap_or(false) {
+            if let Ok(e) = OcrEngine::TryCreateFromLanguage(&lang) {
+                v.push(e);
+            }
+        }
+    }
+    if v.is_empty() {
+        if let Ok(e) = OcrEngine::TryCreateFromUserProfileLanguages() {
+            v.push(e);
+        }
+    }
+    v
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF)
+}
+
+/// Windows OCR separates every Japanese character with a space; join them back.
+pub fn join_cjk(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == ' ' && i > 0 && i + 1 < chars.len() && is_cjk(chars[i - 1]) && is_cjk(chars[i + 1]) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn ocr(path: &Path) -> Result<Vec<OcrLine>> {
+    let engines = engines();
+    let engine = engines.first().ok_or_else(|| anyhow!("Windows OCR is not available (add a language with OCR support)"))?;
+    let max = OcrEngine::MaxImageDimension().unwrap_or(2600);
+    let bitmap = decode_bitmap(&open_stream(path)?, max)?;
+    let (w, h) = (bitmap.PixelWidth()? as f32, bitmap.PixelHeight()? as f32);
+    let result = engine.RecognizeAsync(&bitmap)?.join()?;
+    let mut out = Vec::new();
+    for line in result.Lines()? {
+        let text = join_cjk(&line.Text()?.to_string_lossy());
+        if text.trim().is_empty() {
+            continue;
+        }
+        let (mut x0, mut y0, mut x1, mut y1, mut hmax) = (f32::MAX, f32::MAX, 0f32, 0f32, 0f32);
+        for word in line.Words()? {
+            let r = word.BoundingRect()?;
+            x0 = x0.min(r.X);
+            y0 = y0.min(r.Y);
+            x1 = x1.max(r.X + r.Width);
+            y1 = y1.max(r.Y + r.Height);
+            hmax = hmax.max(r.Height);
+        }
+        if x0 == f32::MAX {
+            continue;
+        }
+        out.push(OcrLine {
+            text,
+            conf: 0.9, // Windows OCR reports no confidence
+            height: hmax / h,
+            top: y0 / h,
+            center_x: (x0 + x1) / 2.0 / w,
+        });
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ images & video
+
+pub fn thumbnail(src: &Path, max: u32, out: &Path) -> Result<()> {
+    match crate::imaging::thumbnail(src, max, out) {
+        Ok(()) => Ok(()),
+        // HEIC / AVIF etc.: Windows' own codecs (when the extensions are installed).
+        Err(e) => {
+            let bmp = decode_bitmap(&open_stream(src)?, max).map_err(|e2| anyhow!("{e}; {e2}"))?;
+            save_bitmap_jpeg(&bmp, out)
+        }
+    }
+}
+
+fn bitmap_to_image(bmp: &SoftwareBitmap) -> Result<image::DynamicImage> {
+    let bmp = SoftwareBitmap::ConvertWithAlpha(bmp, BitmapPixelFormat::Rgba8, BitmapAlphaMode::Straight)?;
+    let (w, h) = (bmp.PixelWidth()? as u32, bmp.PixelHeight()? as u32);
+    let buf = windows::Storage::Streams::Buffer::Create(w * h * 4)?;
+    bmp.CopyToBuffer(&buf)?;
+    let reader = DataReader::FromBuffer(&buf)?;
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    reader.ReadBytes(&mut px)?;
+    let img = image::RgbaImage::from_raw(w, h, px).context("bad bitmap")?;
+    Ok(image::DynamicImage::ImageRgba8(img))
+}
+
+fn save_bitmap_jpeg(bmp: &SoftwareBitmap, out: &Path) -> Result<()> {
+    crate::imaging::save_jpeg(&bitmap_to_image(bmp)?, out, 82)
+}
+
+fn stream_to_image(stream: &IRandomAccessStream) -> Result<image::DynamicImage> {
+    let size = stream.Size()? as u32;
+    let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
+    reader.LoadAsync(size)?.join()?;
+    let mut buf = vec![0u8; size as usize];
+    reader.ReadBytes(&mut buf)?;
+    Ok(image::load_from_memory(&buf)?)
+}
+
+/// Video frames through Media Foundation (no ffmpeg needed): evenly spread, more near the end
+/// (closing cards), with a blank-frame flag.
+pub fn sample_video(src: &Path, count: usize, max: u32, dir: &Path) -> Result<Vec<crate::video::Frame>> {
+    let file = StorageFile::GetFileFromPathAsync(&winrt_path(src)?)?.join()?;
+    let clip = MediaClip::CreateFromFileAsync(&file)?.join()?;
+    let dur = clip.OriginalDuration()?.Duration; // 100 ns ticks
+    if dur <= 0 {
+        bail!("no usable video duration");
+    }
+    let (vw, vh) = clip
+        .GetVideoEncodingProperties()
+        .and_then(|p| Ok((p.Width()?, p.Height()?)))
+        .unwrap_or((1280, 720));
+    let s = (max as f64 / vw.max(vh).max(1) as f64).min(1.0);
+    let (tw, th) = (((vw as f64 * s) as i32).max(2), ((vh as f64 * s) as i32).max(2));
+    let comp = MediaComposition::new()?;
+    comp.Clips()?.Append(&clip)?;
+    let anchors = [0.0, 0.30, 0.58, 0.72, 0.80, 0.90, 1.0];
+    let position = |f: f64| {
+        let i = f * (anchors.len() - 1) as f64;
+        let l = (i.floor() as usize).min(anchors.len() - 2);
+        anchors[l] + i.fract() * (anchors[l + 1] - anchors[l])
+    };
+    let count = count.clamp(1, 16);
+    let mut out = Vec::new();
+    for i in 0..count {
+        let p = position((i as f64 + 0.5) / count as f64).min(0.98);
+        let t = TimeSpan { Duration: (dur as f64 * p) as i64 };
+        let Ok(op) = comp.GetThumbnailAsync(t, tw, th, VideoFramePrecision::NearestFrame) else { continue };
+        let Ok(stream) = op.join() else { continue };
+        let Ok(img) = stream_to_image(&stream.cast()?) else { continue };
+        let path = dir.join(format!("sample_{i:02}.jpg"));
+        crate::imaging::save_jpeg(&img, &path, 85)?;
+        out.push(crate::video::Frame { path, position: p, blank: crate::imaging::is_blank(&img) });
+    }
+    if out.is_empty() {
+        bail!("Windows could not decode frames of this video");
+    }
+    Ok(out)
+}
+
+pub fn poster_frame(src: &Path, max: u32, dir: &Path) -> Result<Option<PathBuf>> {
+    Ok(sample_video(src, 1, max, dir)?.into_iter().next().map(|f| f.path))
+}
+
+pub fn capture_date_native(path: &Path) -> Option<String> {
+    crate::imaging::exif_date(path)
+}
+
+// ------------------------------------------------------------------ files
+
+fn wide(p: &Path) -> Vec<u16> {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    abs.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// (volume serial, file index, creation time)
+pub fn file_identity(p: &Path) -> std::io::Result<(u64, u64, i64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let f = std::fs::OpenOptions::new().read(true).open(p)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let idx = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    let ct = ((info.ftCreationTime.dwHighDateTime as u64) << 32) | info.ftCreationTime.dwLowDateTime as u64;
+    let unix = (ct / 10_000_000) as i64 - 11_644_473_600;
+    Ok((info.dwVolumeSerialNumber as u64, idx, unix))
+}
+
+/// MoveFileExW without REPLACE_EXISTING: fails instead of overwriting.
+pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    let (a, b) = (wide(from), wide(to));
+    unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(|e| {
+        if e.code().0 as u32 == 0x800700B7 || e.code().0 as u32 == 0x80070050 {
+            std::io::Error::new(std::io::ErrorKind::AlreadyExists, e.to_string())
+        } else {
+            std::io::Error::other(e.to_string())
+        }
+    })
+}
+
+// ------------------------------------------------------------------ system
+
+pub fn notify(title: &str, body: &str) {
+    let (t, b) = (title.to_string(), body.to_string());
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new().appname("Namelia").summary(&t).body(&b).show();
+    });
+}
+
+pub fn system_is_japanese() -> bool {
+    windows::System::UserProfile::GlobalizationPreferences::Languages()
+        .ok()
+        .and_then(|l| l.GetAt(0).ok())
+        .map(|s| s.to_string_lossy().starts_with("ja"))
+        .unwrap_or(false)
+}
+
+pub fn process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(h);
+        ok
+    }
+}
+
+pub fn process_name(pid: u32) -> Option<String> {
+    let o = command("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).output().ok()?;
+    let s = String::from_utf8_lossy(&o.stdout);
+    s.split(',').next().map(|x| x.trim_matches('"').to_string()).filter(|x| x.contains('.'))
+}
+
+pub fn terminate(pid: u32) {
+    let _ = command("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+}
+
+pub fn reveal(path: &Path) {
+    let _ = command("explorer").arg(format!("/select,{}", path.display())).spawn();
+}
+
+pub fn open(path: &Path) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let p = wide(path);
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    unsafe {
+        ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(p.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+pub fn open_text(path: &Path) {
+    let _ = command("notepad").arg(path).spawn();
+}
+
+// ------------------------------------------------------------------ shell integration (HKCU)
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// Explorer right-click items for images and videos, and the namelia:// URL scheme.
+pub fn register_shell(gui_exe: &Path) -> Result<()> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hk = RegKey::predef(HKEY_CURRENT_USER);
+    let exe = gui_exe.display().to_string();
+    for class in ["image", "video"] {
+        for (verb, label, arg, icon) in [
+            ("NameliaRename", "Nameliaで名前を付ける…", "--rename", "imageres.dll,-5306"),
+            ("NameliaRestore", "Nameliaで元の名前に戻す", "--restore", "imageres.dll,-5315"),
+        ] {
+            let (k, _) = hk.create_subkey(format!(r"Software\Classes\SystemFileAssociations\{class}\shell\{verb}"))?;
+            k.set_value("", &label)?;
+            k.set_value("Icon", &icon)?;
+            k.set_value("MultiSelectModel", &"Player")?;
+            let (c, _) = k.create_subkey("command")?;
+            c.set_value("", &format!("\"{exe}\" {arg} \"%1\""))?;
+        }
+    }
+    let (u, _) = hk.create_subkey(r"Software\Classes\namelia")?;
+    u.set_value("", &"URL:Namelia")?;
+    u.set_value("URL Protocol", &"")?;
+    let (c, _) = u.create_subkey(r"shell\open\command")?;
+    c.set_value("", &format!("\"{exe}\" --url \"%1\""))?;
+    Ok(())
+}
+
+pub fn unregister_shell() {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hk = RegKey::predef(HKEY_CURRENT_USER);
+    for class in ["image", "video"] {
+        for verb in ["NameliaRename", "NameliaRestore"] {
+            let _ = hk.delete_subkey_all(format!(r"Software\Classes\SystemFileAssociations\{class}\shell\{verb}"));
+        }
+    }
+    let _ = hk.delete_subkey_all(r"Software\Classes\namelia");
+    let _ = set_login_item(None);
+}
+
+/// Start at sign-in (HKCU Run). `None` removes it.
+pub fn set_login_item(gui_exe: Option<&Path>) -> Result<()> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+    use winreg::RegKey;
+    let k = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+        .context("cannot open Run key")?;
+    match gui_exe {
+        Some(exe) => k.set_value("Namelia", &format!("\"{}\" --background", exe.display()))?,
+        None => {
+            let _ = k.delete_value("Namelia");
+        }
+    }
+    Ok(())
+}
+
+pub fn login_item_enabled() -> bool {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(RUN_KEY)
+        .and_then(|k| k.get_value::<String, _>("Namelia"))
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cjk_join() {
+        assert_eq!(super::join_cjk("会 議 メ モ : 新 製 品"), "会議メモ : 新製品");
+        assert_eq!(super::join_cjk("Sam Altman"), "Sam Altman");
+    }
+}

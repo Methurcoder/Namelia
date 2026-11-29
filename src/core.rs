@@ -10,7 +10,6 @@ use crate::namer::{self, NamingCtx, Proposal};
 use crate::search::{self, Hit};
 use anyhow::{bail, Context, Result};
 use serde_json::json;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
@@ -22,17 +21,12 @@ pub struct Core {
     pub paused: AtomicBool,
     pub reload: AtomicBool,
     pub log: Mutex<Vec<String>>,
+    /// Desktop UI hook: requests from other processes (Explorer menu, URLs) are delivered here.
+    ui_sink: Mutex<Option<Box<dyn Fn(serde_json::Value) + Send>>>,
 }
 
 pub fn identity(p: &Path) -> Result<(u64, u64, i64)> {
-    let m = std::fs::symlink_metadata(p)?;
-    let bt = m
-        .created()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    Ok((m.dev(), m.ino(), bt))
+    Ok(crate::platform::file_identity(p)?)
 }
 
 impl Core {
@@ -46,14 +40,29 @@ impl Core {
             paused: AtomicBool::new(false),
             reload: AtomicBool::new(false),
             log: Mutex::new(Vec::new()),
+            ui_sink: Mutex::new(None),
         })
+    }
+
+    pub fn set_ui_sink(&self, f: Box<dyn Fn(serde_json::Value) + Send>) {
+        *self.ui_sink.lock().unwrap() = Some(f);
+    }
+
+    /// Forward a UI request to the desktop app in this process. False if there is none.
+    pub fn send_ui(&self, req: serde_json::Value) -> bool {
+        match self.ui_sink.lock().unwrap().as_ref() {
+            Some(f) => {
+                f(req);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn cfg(&self) -> Config {
         self.cfg.read().unwrap().clone()
     }
 
-    #[cfg_attr(not(feature = "tray"), allow(dead_code))]
     pub fn set_cfg(&self, c: Config) -> Result<()> {
         c.save()?;
         *self.cfg.write().unwrap() = c;
@@ -148,7 +157,7 @@ impl Core {
     /// `auto`: called by the watcher — content-less files (black videos) keep their name.
     pub fn name_file_opts(&self, path: &Path, apply: bool, auto: bool) -> Result<(Proposal, Option<PathBuf>)> {
         let cfg = self.cfg();
-        let path = path.canonicalize().with_context(|| format!("{}", path.display()))?;
+        let path = fsutil::canon(path).with_context(|| format!("{}", path.display()))?;
         let row = self.row_for(&path)?;
         let (prop, hash) = self.propose(&path)?;
         {
@@ -182,7 +191,7 @@ impl Core {
     /// differs from the model's choice is recorded as a naming correction (SFT signal).
     pub fn rename_to(&self, path: &Path, name: &str) -> Result<PathBuf> {
         let cfg = self.cfg();
-        let path = path.canonicalize().with_context(|| format!("{}", path.display()))?;
+        let path = fsutil::canon(path).with_context(|| format!("{}", path.display()))?;
         let row = self.row_for(&path)?;
         let given = Path::new(name.trim());
         let cur_ext = ext_of(&path);
@@ -278,7 +287,7 @@ impl Core {
 
     /// Restore the original name (and original bytes if converted) of `path`.
     pub fn restore_file(&self, path: &Path) -> Result<PathBuf> {
-        let path = path.canonicalize()?;
+        let path = fsutil::canon(path)?;
         let row = self.row_for(&path)?;
         let hist = self.db.lock().unwrap().history_for_file(row.id)?;
         let mut cur = path.clone();

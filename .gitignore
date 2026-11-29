@@ -2,3 +2,4 @@ target/
 *.jsonl
 xcuserdata/
 *.xcuserstate
+dist/

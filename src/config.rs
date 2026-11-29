@@ -2,7 +2,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -75,8 +74,9 @@ impl Default for ModelConfig {
             port: 0,
             idle_unload_secs: 90,
             ctx_per_slot: 8192,
-            parallel: 4,
-            gpu_layers: 99,
+            // Windows build runs on the CPU (RAM only) so it works without a large GPU.
+            parallel: if cfg!(windows) { 2 } else { 4 },
+            gpu_layers: if cfg!(windows) { 0 } else { 99 },
             threads: None,
             startup_timeout_secs: 900,
             max_images: 4,
@@ -125,7 +125,7 @@ impl Default for Config {
     fn default() -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         Self {
-            watch_dirs: vec![home.join("Desktop"), home.join("Downloads")],
+            watch_dirs: default_watch_dirs(&home),
             recursive: false,
             auto_rename: true,
             rename_only_generic_names: true,
@@ -210,19 +210,25 @@ impl Config {
 
 fn system_is_japanese() -> bool {
     static JA: OnceLock<bool> = OnceLock::new();
-    *JA.get_or_init(|| {
-        if let Ok(o) = Command::new("defaults").args(["read", "-g", "AppleLanguages"]).output() {
-            let s = String::from_utf8_lossy(&o.stdout);
-            if let Some(first) = s
-                .lines()
-                .map(|l| l.trim().trim_matches(|c| c == '"' || c == ',' || c == '('))
-                .find(|l| !l.is_empty())
-            {
-                return first.starts_with("ja");
+    *JA.get_or_init(crate::platform::system_is_japanese)
+}
+
+fn default_watch_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut v = vec![
+        dirs::desktop_dir().unwrap_or_else(|| home.join("Desktop")),
+        dirs::download_dir().unwrap_or_else(|| home.join("Downloads")),
+    ];
+    if cfg!(windows) {
+        // Snipping Tool / Game Bar save here.
+        let pics = dirs::picture_dir().unwrap_or_else(|| home.join("Pictures"));
+        let vids = dirs::video_dir().unwrap_or_else(|| home.join("Videos"));
+        for d in [pics.join("Screenshots"), vids.join("Screen Recordings"), vids.join("Captures")] {
+            if d.is_dir() {
+                v.push(d);
             }
         }
-        std::env::var("LANG").map(|l| l.starts_with("ja")).unwrap_or(false)
-    })
+    }
+    v
 }
 
 pub fn support_dir() -> PathBuf {
@@ -250,6 +256,7 @@ pub fn backup_dir() -> PathBuf {
 }
 /// Unix sockets are limited to ~104 bytes, so the socket lives in the (short) per-user temp dir,
 /// keyed by the support dir so separate NAMELIA_HOME instances never collide.
+#[cfg(unix)]
 pub fn socket_path() -> PathBuf {
     let key = blake3::hash(support_dir().to_string_lossy().as_bytes()).to_hex();
     let uid = unsafe { libc::getuid() };

@@ -26,7 +26,7 @@ pub struct Hit {
     pub date: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchMedia {
     Image,
@@ -143,7 +143,7 @@ pub fn search(
     limit: usize,
     scope: &SearchScope,
 ) -> Result<Vec<Hit>> {
-    let folder = scope.folder.as_deref().map(std::fs::canonicalize).transpose()?;
+    let folder = scope.folder.as_deref().map(crate::fsutil::canon).transpose()?;
     if folder.as_ref().is_some_and(|path| !path.is_dir()) {
         anyhow::bail!("search scope must be a folder");
     }
@@ -156,7 +156,7 @@ pub fn search(
         .into_iter()
         .filter(|r| r.path.is_file())
         .filter(|r| folder.as_ref().is_none_or(|folder| {
-            r.path.starts_with(folder) || r.path.canonicalize().is_ok_and(|p| p.starts_with(folder))
+            r.path.starts_with(folder) || crate::fsutil::canon(&r.path).is_ok_and(|p| p.starts_with(folder))
         }))
         .filter_map(|r| {
             let kind = match r.kind.as_deref() {

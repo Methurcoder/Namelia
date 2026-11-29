@@ -1,13 +1,15 @@
-//! On-device OCR through Apple's Vision framework (Japanese + English, Neural Engine).
-use anyhow::{anyhow, Result};
-use objc2::rc::autoreleasepool;
-use objc2::AnyThread;
-use objc2_foundation::{NSArray, NSDictionary, NSString, NSURL};
-use objc2_vision::{
-    VNImageRequestHandler, VNRecognizeTextRequest, VNRequest, VNRequestTextRecognitionLevel,
-};
+//! On-device OCR: Apple Vision on macOS, Windows.Media.Ocr on Windows (Japanese + English).
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+#[cfg(target_os = "macos")]
+use anyhow::anyhow;
+#[cfg(target_os = "macos")]
+use objc2::{rc::autoreleasepool, AnyThread};
+#[cfg(target_os = "macos")]
+use objc2_foundation::{NSArray, NSDictionary, NSString, NSURL};
+#[cfg(target_os = "macos")]
+use objc2_vision::{VNImageRequestHandler, VNRecognizeTextRequest, VNRequest, VNRequestTextRecognitionLevel};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OcrLine {
@@ -21,6 +23,12 @@ pub struct OcrLine {
     pub center_x: f32,
 }
 
+#[cfg(windows)]
+pub fn recognize(path: &Path) -> Result<Vec<OcrLine>> {
+    crate::platform::ocr(path)
+}
+
+#[cfg(target_os = "macos")]
 pub fn recognize(path: &Path) -> Result<Vec<OcrLine>> {
     // Vision occasionally fails while (re)loading its models; retry once.
     match autoreleasepool(|_| unsafe { recognize_inner(path) }) {
@@ -33,6 +41,7 @@ pub fn recognize(path: &Path) -> Result<Vec<OcrLine>> {
     }
 }
 
+#[cfg(target_os = "macos")]
 unsafe fn recognize_inner(path: &Path) -> Result<Vec<OcrLine>> {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     let opts = NSDictionary::new();

@@ -4,6 +4,9 @@ set -e
 cd "$(dirname "$0")/.."
 xcodebuild -project app/Namelia.xcodeproj -scheme Namelia -configuration Release \
   -derivedDataPath target/xcode build | grep -E 'error|BUILD (SUCCEEDED|FAILED)'
+# Xcode may skip re-signing when only the embedded engine changed: seal the bundle again.
+codesign --force --sign - target/xcode/Build/Products/Release/Namelia.app
+codesign --verify --deep target/xcode/Build/Products/Release/Namelia.app
 if [ "$1" = "--install" ]; then
   osascript -e 'tell application id "dev.namelia.Namelia" to quit' 2>/dev/null || true
   sleep 1
