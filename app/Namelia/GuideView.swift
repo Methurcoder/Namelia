@@ -13,7 +13,7 @@ struct GuideView: View {
                 .accessibilityAddTraits(.isHeader)
 
             VStack(alignment: .leading, spacing: 6) {
-                Label("画面上部のメニューバー", systemImage: state.menuBarIcon)
+                Label { Text("画面上部のメニューバー") } icon: { Image(state.menuBarIcon) }
                     .font(.headline)
                 Text("画面上部にあるこのアイコンから、検索、直前の変更の取り消し、監視の一時停止、設定ができます。")
                     .foregroundStyle(.secondary)

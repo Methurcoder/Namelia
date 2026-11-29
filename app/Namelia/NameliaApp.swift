@@ -12,7 +12,7 @@ struct NameliaApp: App {
         MenuBarExtra {
             MenuContent().environmentObject(state)
         } label: {
-            Image(systemName: state.menuBarIcon).accessibilityLabel("Namelia")
+            Image(state.menuBarIcon).accessibilityLabel("Namelia")
         }
     }
 }
@@ -73,7 +73,7 @@ final class AppState: ObservableObject {
     @Published var paused = false
     @Published var statusLine = "起動中…"
     private var timer: Timer?
-    var menuBarIcon: String { paused ? "pause.circle" : "text.below.photo" }
+    var menuBarIcon: String { paused ? "MenuBarIconPaused" : "MenuBarIcon" }
 
     func startPolling() {
         refresh()

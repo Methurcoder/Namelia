@@ -207,45 +207,18 @@ pub fn japanese_font() -> Option<Vec<u8>> {
     candidates.iter().find_map(|p| std::fs::read(p).ok())
 }
 
-/// App icon (RGBA, `size`²): a rounded blue tile with a photo and a name tag.
+/// App icon (RGBA, `size`²) from the shipped artwork (assets/namelia-icon.svg).
 pub fn icon_rgba(size: u32) -> Vec<u8> {
-    let s = size as f32;
-    let mut px = vec![0u8; (size * size * 4) as usize];
-    let r = s * 0.22;
-    for y in 0..size {
-        for x in 0..size {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            // rounded square mask
-            let dx = (fx - s / 2.0).abs() - (s / 2.0 - r);
-            let dy = (fy - s / 2.0).abs() - (s / 2.0 - r);
-            let d = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() - r;
-            if d > 0.5 {
-                continue;
-            }
-            let a = (0.5 - d).clamp(0.0, 1.0);
-            let t = fy / s;
-            let mut c = [(40.0 + 30.0 * t) as u8, (110.0 + 30.0 * t) as u8, (230.0 - 20.0 * t) as u8];
-            // photo frame
-            let (u, v) = (fx / s, fy / s);
-            if (0.2..0.8).contains(&u) && (0.22..0.66).contains(&v) {
-                c = [245, 248, 255];
-                let mountain = v > 0.66 - (0.3 - (u - 0.42).abs()).max(0.0) * 1.1;
-                let sun = ((u - 0.66).powi(2) + (v - 0.34).powi(2)).sqrt() < 0.06;
-                if mountain {
-                    c = [70, 170, 120];
-                } else if sun {
-                    c = [255, 196, 60];
-                }
-            }
-            // name tag
-            if (0.2..0.8).contains(&u) && (0.72..0.8).contains(&v) {
-                c = [255, 255, 255];
-            }
-            let i = ((y * size + x) * 4) as usize;
-            px[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], (a * 255.0) as u8]);
-        }
-    }
-    px
+    let src: &[u8] = if size <= 32 {
+        include_bytes!("../../assets/png/namelia-32.png")
+    } else if size <= 64 {
+        include_bytes!("../../assets/png/namelia-64.png")
+    } else {
+        include_bytes!("../../assets/png/namelia-256.png")
+    };
+    image::load_from_memory(src)
+        .map(|i| i.resize_exact(size, size, image::imageops::FilterType::Lanczos3).to_rgba8().into_raw())
+        .unwrap_or_else(|_| vec![0; (size * size * 4) as usize])
 }
 
 #[cfg(test)]
