@@ -18,6 +18,7 @@ pub struct Core {
     cfg: RwLock<Config>,
     pub db: Mutex<Db>,
     pub model: ModelManager,
+    pub titles: ModelManager,
     pub paused: AtomicBool,
     pub reload: AtomicBool,
     pub log: Mutex<Vec<String>>,
@@ -37,6 +38,7 @@ impl Core {
             cfg: RwLock::new(cfg),
             db: Mutex::new(db),
             model: ModelManager::new(),
+            titles: ModelManager::for_titles(),
             paused: AtomicBool::new(false),
             reload: AtomicBool::new(false),
             log: Mutex::new(Vec::new()),
@@ -108,6 +110,7 @@ impl Core {
         let cfg = self.cfg();
         let hash = media::hash_file(path)?;
         let japanese = cfg.japanese();
+        let title_model = namer::title_model_id(&cfg);
         let dup = {
             let db = self.db.lock().unwrap();
             db.by_hash(&hash)?
@@ -117,6 +120,7 @@ impl Core {
                     let ctx = serde_json::from_str::<NamingCtx>(r.naming_ctx.as_deref()?).ok()?;
                     (ctx.version == namer::naming_version(&ctx.kind)
                         && ctx.japanese == japanese
+                        && ctx.title_model.as_deref() == Some(title_model.as_str())
                         && (ctx.model_used || matches!(ctx.category.as_str(), "chat" | "product_intro")))
                         .then_some((r, ctx))
                 })
@@ -145,7 +149,7 @@ impl Core {
                 hash,
             ));
         }
-        let p = namer::analyze(&cfg, &self.model, path)?;
+        let p = namer::analyze(&cfg, &self.model, &self.titles, path)?;
         Ok((p, hash))
     }
 
@@ -171,7 +175,10 @@ impl Core {
                 prop.date.as_deref(),
             )?;
         }
-        if !apply || (auto && prop.ctx.blank) {
+        if auto && prop.ctx.title_error.is_some() {
+            self.log(format!("AI title generation unavailable: {}", prop.ctx.title_error.as_deref().unwrap_or_default()));
+        }
+        if !apply || (auto && (prop.ctx.blank || prop.ctx.title_error.is_some())) {
             return Ok((prop, None));
         }
         let dir = path.parent().context("no parent dir")?;
@@ -511,7 +518,7 @@ impl Core {
             "{} | mode: {:?} | model: {} | watching {} folder(s) | files {files}, operations {hist}, feedback {fb} | convert-on-ext-change: {}",
             if self.paused.load(Ordering::SeqCst) { "paused" } else { "running" },
             cfg.mode,
-            if self.model.is_loaded() { "loaded" } else { "unloaded" },
+            if self.model.is_loaded() || self.titles.is_loaded() { "loaded" } else { "unloaded" },
             cfg.watch_dirs.len(),
             if cfg.convert_on_extension_change { "on" } else { "off" },
         )

@@ -90,11 +90,14 @@ pub fn run_watch_loop(core: Arc<Core>) -> Result<()> {
             if !crate::platform::process_alive(ppid as u32) {
                 core.log("parent app exited; stopping");
                 core.model.shutdown();
+                core.titles.shutdown();
                 std::process::exit(0);
             }
         }
         if last_reap.elapsed() > Duration::from_secs(5) {
-            core.model.reap_idle(&core.cfg());
+            let config = core.cfg();
+            core.model.reap_idle(&config);
+            core.titles.reap_idle(&config);
             last_reap = Instant::now();
         }
     }
@@ -111,7 +114,7 @@ pub fn handle(core: &Core, req: &Value) -> Value {
                     "status": core.status(),
                     "paused": core.paused.load(Ordering::SeqCst),
                     "mode": c.mode,
-                    "model_loaded": core.model.is_loaded(),
+                    "model_loaded": core.model.is_loaded() || core.titles.is_loaded(),
                     "watching": c.watch_dirs,
                 })
             }

@@ -3,7 +3,7 @@
 use super::command;
 use crate::ocr::OcrLine;
 use anyhow::{anyhow, bail, Context, Result};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Foundation::TimeSpan;
@@ -301,6 +301,43 @@ pub fn open(path: &Path) {
 
 pub fn open_text(path: &Path) {
     let _ = command("notepad").arg(path).spawn();
+}
+
+pub const VC_RUNTIME_DOWNLOAD: &str = "https://aka.ms/vc14/vc_redist.x64.exe";
+
+/// The MSVC-built llama.cpp in the Windows ZIP uses the x64 v14 runtime.
+pub fn missing_bundled_vc_runtime(server: &Path) -> bool {
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let Some(folder) = super::exe_dir().map(|dir| dir.join("llama")) else {
+        return false;
+    };
+    if server != folder.join("llama-server.exe") || !server.is_file() {
+        return false;
+    }
+    let mut buffer = [0u16; 260];
+    let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return false;
+    }
+    let system_dir = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+    ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
+        .iter()
+        .any(|dll| !folder.join(dll).is_file() && !system_dir.join(dll).is_file())
+}
+
+#[cfg(feature = "gui")]
+pub fn open_vc_runtime_download() -> Result<()> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let url: Vec<u16> = VC_RUNTIME_DOWNLOAD.encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(None, windows::core::w!("open"), PCWSTR(url.as_ptr()), PCWSTR::null(),
+            PCWSTR::null(), SW_SHOWNORMAL)
+    };
+    if result.0 as isize <= 32 {
+        bail!("Could not open the Microsoft Visual C++ download ({})", result.0 as isize);
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ shell integration (HKCU)

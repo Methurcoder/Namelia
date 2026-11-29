@@ -157,3 +157,80 @@ fn write_jpeg(image: &CGImage, path: &Path) -> Result<()> {
 }
 
 }
+
+/// Short audio sections near the selected scene and the end, with a 12-second total budget.
+fn audio_windows(duration: f64, focus: f64) -> Vec<(f64, f64)> {
+    if duration <= 12.0 {
+        return vec![(0.0, duration.max(0.1))];
+    }
+    let closing = duration - 7.0;
+    let scene = (duration * focus.clamp(0.0, 1.0) - 2.5).clamp(0.0, closing - 5.0);
+    vec![(scene, 5.0), (closing, 7.0)]
+}
+
+pub fn audio_parts(src: &Path, dir: &Path, focus: f64) -> Vec<String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::process::Stdio;
+    let duration = crate::media::video_duration(src)
+        .filter(|d| d.is_finite() && *d > 0.0).unwrap_or(7.0);
+    audio_windows(duration, focus).into_iter().enumerate().filter_map(|(i, (start, duration))| {
+        let file = dir.join(format!("audio_{i}.wav"));
+        let status = crate::platform::command("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-ss", &format!("{start:.3}"), "-i"])
+            .arg(src)
+            .args(["-map", "0:a:0", "-vn", "-t", &format!("{duration:.3}"),
+                "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-y"])
+            .arg(&file)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .status().ok()?;
+        if !status.success() {
+            return None;
+        }
+        let bytes = std::fs::read(file).ok()?;
+        audible_wav(&bytes).then(|| STANDARD.encode(bytes))
+    }).collect()
+}
+
+// FFmpeg writes a 16-bit mono PCM WAV. Ignore headers and silent tracks.
+fn audible_wav(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return false;
+    }
+    let mut chunks = &bytes[12..];
+    while let Some(header) = chunks.get(..8) {
+        let size = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        let Some(data) = chunks[8..].get(..size) else { return false };
+        if &header[..4] == b"data" {
+            return data.chunks_exact(2)
+                .filter(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs() > 164)
+                .take(160)
+                .count() == 160;
+        }
+        let Some(rest) = chunks[8..].get(size.saturating_add(size % 2)..) else { return false };
+        chunks = rest;
+    }
+    false
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    #[test]
+    fn wav_header_does_not_count_as_audio() {
+        let mut wav = b"RIFF\x00\x00\x00\x00WAVEdata\x40\x01\x00\x00".to_vec();
+        wav.extend_from_slice(&[0; 320]);
+        assert!(!audible_wav(&wav));
+        for sample in wav[20..].chunks_exact_mut(2) {
+            sample.copy_from_slice(&400i16.to_le_bytes());
+        }
+        assert!(audible_wav(&wav));
+    }
+
+    #[test]
+    fn clips_short_audio_and_preserves_the_tail_of_long_audio() {
+        assert_eq!(audio_windows(8.0, 0.5), vec![(0.0, 8.0)]);
+        assert_eq!(audio_windows(100.0, 0.6), vec![(57.5, 5.0), (93.0, 7.0)]);
+        assert_eq!(audio_windows(100.0, 0.99), vec![(88.0, 5.0), (93.0, 7.0)]);
+    }
+}

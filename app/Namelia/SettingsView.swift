@@ -180,8 +180,18 @@ private struct ModelTab: View {
     @State private var showAdvanced = false
     var body: some View {
         Form {
+            Section("命名モデル") {
+                Picker("命名モデル", selection: Binding(
+                    get: { s.namingMode ?? "advanced" },
+                    set: { s.namingMode = $0 }
+                )) {
+                    Text("LFM3-Omni-2B（画像・動画・音声）").tag("advanced")
+                    Text("LFM2.5-VL-450M（軽量・画像と動画フレーム）").tag("standard")
+                }
+                .pickerStyle(.radioGroup)
+            }
             Section {
-                Picker("モデル", selection: $s.mode) {
+                Picker("検索モデル", selection: $s.mode) {
                     Text("高精度（推奨）— d1-2B（約1.8 GB）").tag("advanced")
                     Text("軽量 — d1-omni-600M（速い・約0.9 GB、1枚だけを探す検索は苦手）").tag("standard")
                 }

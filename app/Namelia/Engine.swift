@@ -154,12 +154,15 @@ struct ModelSpec: Codable, Equatable {
     var hf: String
     var gguf: String?
     var mmproj: String?
+    var mmprojUrl: String?
 }
 
 struct ModelSettings: Codable, Equatable {
     var llamaServer: String
     var standard: ModelSpec
     var advanced: ModelSpec
+    var titleStandard: ModelSpec?
+    var titleAdvanced: ModelSpec?
     var port: Int
     var idleUnloadSecs: Int
     var ctxPerSlot: Int
@@ -176,6 +179,7 @@ struct NameliaSettings: Codable, Equatable {
     var autoRename: Bool
     var renameOnlyGenericNames: Bool
     var mode: String
+    var namingMode: String?
     var nameLanguage: String
     var nameMaxChars: Int
     var datePrefix: Bool

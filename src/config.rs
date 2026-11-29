@@ -31,6 +31,8 @@ pub struct ModelSpec {
     /// Local multimodal projector GGUF (needed with `gguf` for image input).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mmproj: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +42,8 @@ pub struct ModelConfig {
     pub llama_server: String,
     pub standard: ModelSpec,
     pub advanced: ModelSpec,
+    pub title_standard: ModelSpec,
+    pub title_advanced: ModelSpec,
     /// 0 = pick a free port.
     pub port: u16,
     /// Unload the model (kill llama-server) after this many idle seconds -> near-zero RAM when idle.
@@ -65,11 +69,25 @@ impl Default for ModelConfig {
                 hf: "LiquidAI/d1-omni-600M-GGUF:Q8_0".into(),
                 gguf: None,
                 mmproj: None,
+                mmproj_url: None,
             },
             advanced: ModelSpec {
                 hf: "LiquidAI/d1-2B-GGUF:Q4_K_M".into(),
                 gguf: None,
                 mmproj: None,
+                mmproj_url: None,
+            },
+            title_standard: ModelSpec {
+                hf: "LiquidAI/LFM2.5-VL-450M-GGUF:Q4_K_M".into(),
+                gguf: None,
+                mmproj: None,
+                mmproj_url: Some("https://huggingface.co/LiquidAI/LFM2.5-VL-450M-GGUF/resolve/main/mmproj-LFM2.5-VL-450m-Q8_0.gguf".into()),
+            },
+            title_advanced: ModelSpec {
+                hf: "LiquidAI/LFM3-Omni-2B-GGUF:Q4_K_M".into(),
+                gguf: None,
+                mmproj: None,
+                mmproj_url: Some("https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/main/mmproj-LFM3-Omni-2B-Q4_K_M.gguf".into()),
             },
             port: 0,
             idle_unload_secs: 90,
@@ -97,6 +115,8 @@ pub struct Config {
     pub rename_only_generic_names: bool,
     /// advanced = d1-2B (default, accurate), standard = d1-omni-600M (fast, light)
     pub mode: Mode,
+    /// Generative model for titles, independent of the decision model used for search.
+    pub naming_mode: Mode,
     pub name_language: NameLang,
     pub name_max_chars: usize,
     /// Prefix names with the capture date (YYYY-MM-DD_).
@@ -130,6 +150,7 @@ impl Default for Config {
             auto_rename: true,
             rename_only_generic_names: true,
             mode: Mode::Advanced,
+            naming_mode: Mode::Advanced,
             name_language: NameLang::Auto,
             name_max_chars: 60,
             date_prefix: true,
@@ -175,6 +196,13 @@ impl Config {
         }
     }
 
+    pub fn title_model(&self) -> &ModelSpec {
+        match self.naming_mode {
+            Mode::Standard => &self.model.title_standard,
+            Mode::Advanced => &self.model.title_advanced,
+        }
+    }
+
     pub fn japanese(&self) -> bool {
         match self.name_language {
             NameLang::Ja => true,
@@ -195,7 +223,7 @@ impl Config {
         for (i, part) in parts.iter().enumerate() {
             let tbl = cur.as_table_mut().context("not a table")?;
             if i == parts.len() - 1 {
-                if !tbl.contains_key(*part) && !matches!(*part, "gguf" | "mmproj" | "threads") {
+                if !tbl.contains_key(*part) && !matches!(*part, "gguf" | "mmproj" | "mmproj_url" | "threads") {
                     bail!("unknown key: {key}");
                 }
                 tbl.insert(part.to_string(), val.clone());

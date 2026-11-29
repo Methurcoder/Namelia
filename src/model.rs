@@ -7,6 +7,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- questions
@@ -93,6 +94,8 @@ pub struct ModelManager {
     server: Mutex<Option<Server>>,
     last_used: Mutex<Instant>,
     agent: ureq::Agent,
+    generates_titles: bool,
+    active: AtomicUsize,
 }
 
 impl Default for ModelManager {
@@ -101,18 +104,14 @@ impl Default for ModelManager {
     }
 }
 
-fn pid_file() -> std::path::PathBuf {
-    support_dir().join("llama-server.pid")
-}
-
-fn kill_stale() {
-    if let Ok(s) = std::fs::read_to_string(pid_file()) {
+fn kill_stale(pid_file: &Path) {
+    if let Ok(s) = std::fs::read_to_string(pid_file) {
         if let Ok(pid) = s.trim().parse::<u32>() {
             if crate::platform::process_name(pid).is_some_and(|n| n.contains("llama-server")) {
                 crate::platform::terminate(pid);
             }
         }
-        let _ = std::fs::remove_file(pid_file());
+        let _ = std::fs::remove_file(pid_file);
     }
 }
 
@@ -147,15 +146,25 @@ fn free_port() -> Result<u16> {
     Ok(l.local_addr()?.port())
 }
 
-fn log_tail() -> String {
-    let s = std::fs::read_to_string(log_path("llama-server.log")).unwrap_or_default();
+fn log_tail(log: &Path) -> String {
+    let s = std::fs::read_to_string(log).unwrap_or_default();
     let lines: Vec<&str> = s.lines().collect();
     lines[lines.len().saturating_sub(15)..].join("\n")
 }
 
 impl ModelManager {
     pub fn new() -> Self {
+        Self::with_titles(false)
+    }
+
+    pub fn for_titles() -> Self {
+        Self::with_titles(true)
+    }
+
+    fn with_titles(generates_titles: bool) -> Self {
         Self {
+            generates_titles,
+            active: AtomicUsize::new(0),
             server: Mutex::new(None),
             last_used: Mutex::new(Instant::now()),
             agent: ureq::AgentBuilder::new()
@@ -165,9 +174,8 @@ impl ModelManager {
         }
     }
 
-    fn key(cfg: &Config) -> String {
-        let m = cfg.active_model();
-        format!("{:?}|{}|{:?}|{:?}|{}|{}", cfg.mode, m.hf, m.gguf, m.mmproj, cfg.model.ctx_per_slot, cfg.model.parallel)
+    fn pid_file(&self) -> std::path::PathBuf {
+        support_dir().join(if self.generates_titles { "title-server.pid" } else { "llama-server.pid" })
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -176,33 +184,47 @@ impl ModelManager {
 
     /// Start (or reuse) llama-server for the active mode; returns its port.
     fn ensure(&self, cfg: &Config) -> Result<u16> {
+        let (spec, slots, ctx, requested_port) = if self.generates_titles {
+            (cfg.title_model(), 1, 4096, 0)
+        } else {
+            (cfg.active_model(), cfg.model.parallel.max(1), cfg.model.ctx_per_slot.max(2048), cfg.model.port)
+        };
+        let key = format!("{spec:?}|{slots}|{ctx}|{requested_port}|{}|{}|{:?}",
+            cfg.model.llama_server, cfg.model.gpu_layers, cfg.model.threads);
         let mut guard = self.server.lock().unwrap();
-        let key = Self::key(cfg);
-        if let Some(s) = guard.as_mut() {
-            if s.key == key && matches!(s.child.try_wait(), Ok(None)) {
-                return Ok(s.port);
+        if let Some(server) = guard.as_mut() {
+            if server.key == key && matches!(server.child.try_wait(), Ok(None)) {
+                return Ok(server.port);
             }
-            let _ = s.child.kill();
-            let _ = s.child.wait();
+            let _ = server.child.kill();
+            let _ = server.child.wait();
             *guard = None;
         }
-        kill_stale();
-        let port = if cfg.model.port != 0 { cfg.model.port } else { free_port()? };
-        let spec = cfg.active_model();
-        let slots = cfg.model.parallel.max(1);
-        let ctx = cfg.model.ctx_per_slot.max(2048);
-        let mut cmd = crate::platform::command(llama_server_path(cfg));
+        let pid_file = self.pid_file();
+        kill_stale(&pid_file);
+        let port = if requested_port == 0 { free_port()? } else { requested_port };
+        let server_path = llama_server_path(cfg);
+        #[cfg(windows)]
+        if crate::platform::missing_bundled_vc_runtime(&server_path) {
+            bail!("Install Microsoft Visual C++ Redistributable (x64) to use the bundled llama-server: {}",
+                crate::platform::VC_RUNTIME_DOWNLOAD);
+        }
+        let mut cmd = crate::platform::command(&server_path);
         cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()]);
-        match &spec.gguf {
-            Some(g) => {
-                cmd.arg("-m").arg(g);
-                if let Some(mm) = &spec.mmproj {
-                    cmd.arg("--mmproj").arg(mm);
-                }
+        if let Some(model) = &spec.gguf {
+            cmd.arg("-m").arg(model);
+        } else {
+            cmd.args(["-hf", &spec.hf]);
+        }
+        if let Some(projector) = &spec.mmproj {
+            cmd.arg("--mmproj").arg(projector);
+        } else if spec.gguf.is_none() {
+            if let Some(url) = &spec.mmproj_url {
+                cmd.args(["--mmproj-url", url]);
             }
-            None => {
-                cmd.args(["-hf", &spec.hf]);
-            }
+        }
+        if self.generates_titles {
+            cmd.args(["--reasoning", "off"]);
         }
         cmd.args([
             "-c",
@@ -216,10 +238,14 @@ impl ModelManager {
             "-ngl",
             &cfg.model.gpu_layers.to_string(),
         ]);
+        if cfg.model.gpu_layers == 0 {
+            cmd.args(["--device", "none", "--no-mmproj-offload", "--no-kv-offload", "--no-op-offload"]);
+        }
         if let Some(t) = cfg.model.threads {
             cmd.args(["-t", &t.to_string()]);
         }
-        let log = std::fs::File::create(log_path("llama-server.log"))?;
+        let log_file = log_path(if self.generates_titles { "title-server.log" } else { "llama-server.log" });
+        let log = std::fs::File::create(&log_file)?;
         cmd.stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
@@ -230,52 +256,40 @@ impl ModelManager {
                 if cfg!(windows) { "reinstall Namelia (llama\\llama-server.exe is missing)" } else { "install llama.cpp >= v1.0.0 (`brew install llama.cpp`)" }
             )
         })?;
-        let _ = std::fs::write(pid_file(), child.id().to_string());
+        let _ = std::fs::write(&pid_file, child.id().to_string());
 
-        // Wait for health (the first run downloads the GGUF + mmproj).
-        let deadline = Instant::now() + Duration::from_secs(cfg.model.startup_timeout_secs);
-        let health = format!("http://127.0.0.1:{port}/health");
-        loop {
-            if let Ok(Some(st)) = child.try_wait() {
-                bail!("llama-server exited ({st}).\n{}", log_tail());
-            }
-            if let Ok(r) = self.agent.get(&health).timeout(Duration::from_secs(2)).call() {
-                if r.status() == 200 {
+        let startup = (|| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(cfg.model.startup_timeout_secs);
+            let health = format!("http://127.0.0.1:{port}/health");
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    bail!("llama-server exited ({status}).\n{}", log_tail(&log_file));
+                }
+                if self.agent.get(&health).timeout(Duration::from_secs(2)).call().is_ok_and(|r| r.status() == 200) {
                     break;
                 }
+                if Instant::now() > deadline {
+                    bail!("llama-server did not become ready in time.\n{}", log_tail(&log_file));
+                }
+                std::thread::sleep(Duration::from_millis(200));
             }
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                bail!("llama-server did not become ready in time.\n{}", log_tail());
+            if !self.generates_titles {
+                let models: Value = self.agent.get(&format!("http://127.0.0.1:{port}/v1/models"))
+                    .call().map_err(|e| anyhow!("{e}"))?.into_json()?;
+                let decisions = models["data"].as_array().into_iter().flatten().any(|m| {
+                    m["architecture"]["output_modalities"].as_array().into_iter().flatten().any(|x| x == "decisions")
+                });
+                if !decisions {
+                    bail!("llama-server does not support /v1/systemone (d1 decision models). Use llama.cpp >= v1.0.0.");
+                }
             }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-
-        // Make sure this llama.cpp actually serves native decision models.
-        let models: Value = self
-            .agent
-            .get(&format!("http://127.0.0.1:{port}/v1/models"))
-            .call()
-            .map_err(|e| anyhow!("{e}"))?
-            .into_json()?;
-        let decisions = models["data"]
-            .as_array()
-            .map(|a| {
-                a.iter().any(|m| {
-                    m["architecture"]["output_modalities"]
-                        .as_array()
-                        .map(|o| o.iter().any(|x| x == "decisions"))
-                        .unwrap_or(false)
-                })
-            })
-            .unwrap_or(false);
-        if !decisions {
+            Ok(())
+        })();
+        if let Err(error) = startup {
             let _ = child.kill();
             let _ = child.wait();
-            bail!(
-                "this llama-server does not support /v1/systemone (d1 decision models).\n\
-                 Upgrade llama.cpp to >= v1.0.0:  brew upgrade llama.cpp"
-            );
+            let _ = std::fs::remove_file(&pid_file);
+            return Err(error);
         }
         *guard = Some(Server { child, port, key });
         *self.last_used.lock().unwrap() = Instant::now();
@@ -288,45 +302,72 @@ impl ModelManager {
     }
 
     pub fn systemone(&self, cfg: &Config, body: &Value) -> Result<Answers> {
-        let port = self.ensure(cfg)?;
-        *self.last_used.lock().unwrap() = Instant::now();
-        let url = format!("http://127.0.0.1:{port}/v1/systemone");
-        let res = self.agent.post(&url).send_json(body.clone());
-        *self.last_used.lock().unwrap() = Instant::now();
-        match res {
-            Ok(r) => Ok(Answers(r.into_json()?)),
-            Err(ureq::Error::Status(code, r)) => {
-                bail!("model error {code}: {}", r.into_string().unwrap_or_default())
-            }
-            Err(e) => Err(anyhow!("model request failed: {e}")),
-        }
+        self.post(cfg, "/v1/systemone", body).map(Answers)
     }
 
-    /// Kill the server after `idle_unload_secs` without requests (keeps idle RAM near zero).
-    pub fn reap_idle(&self, cfg: &Config) {
-        let idle = self.last_used.lock().unwrap().elapsed();
-        if idle < Duration::from_secs(cfg.model.idle_unload_secs) {
-            return;
+    pub fn generate_title(&self, cfg: &Config, body: &Value) -> Result<String> {
+        let response = self.post(cfg, "/v1/chat/completions", body)?;
+        let choice = &response["choices"][0];
+        if choice["finish_reason"] == "length" {
+            bail!("title exceeded the output limit");
         }
-        self.shutdown();
+        choice["message"]["content"].as_str().map(str::to_owned).context("title model returned no text")
+    }
+
+    fn post(&self, cfg: &Config, endpoint: &str, body: &Value) -> Result<Value> {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let result = (|| -> Result<Value> {
+            let port = self.ensure(cfg)?;
+            let mut request = self.agent.post(&format!("http://127.0.0.1:{port}{endpoint}"));
+            if self.generates_titles {
+                request = request.timeout(Duration::from_secs(90));
+            }
+            match request.send_json(body.clone()) {
+                Ok(r) => Ok(r.into_json()?),
+                Err(ureq::Error::Status(code, r)) => {
+                    bail!("model error {code}: {}", r.into_string().unwrap_or_default())
+                }
+                Err(e) => Err(anyhow!("model request failed: {e}")),
+            }
+        })();
+        *self.last_used.lock().unwrap() = Instant::now();
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+
+    /// Release an idle server, without interrupting concurrent requests.
+    pub fn reap_idle(&self, cfg: &Config) {
+        if self.active.load(Ordering::SeqCst) != 0 { return; }
+        let mut server = self.server.lock().unwrap();
+        if self.active.load(Ordering::SeqCst) == 0
+            && self.last_used.lock().unwrap().elapsed() >= Duration::from_secs(cfg.model.idle_unload_secs)
+        {
+            self.stop(server.take());
+        }
     }
 
     pub fn shutdown(&self) {
-        if let Some(mut s) = self.server.lock().unwrap().take() {
+        let mut server = self.server.lock().unwrap();
+        self.stop(server.take());
+    }
+
+    fn stop(&self, server: Option<Server>) {
+        if let Some(mut server) = server {
             #[cfg(unix)]
-            crate::platform::terminate(s.child.id());
-            let t = Instant::now();
-            while t.elapsed() < Duration::from_secs(3) {
-                if let Ok(Some(_)) = s.child.try_wait() {
-                    break;
+            {
+                crate::platform::terminate(server.child.id());
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_secs(3) {
+                    if let Ok(Some(_)) = server.child.try_wait() { break; }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
-                std::thread::sleep(Duration::from_millis(50));
             }
-            let _ = s.child.kill();
-            let _ = s.child.wait();
-            let _ = std::fs::remove_file(pid_file());
+            let _ = server.child.kill();
+            let _ = server.child.wait();
+            let _ = std::fs::remove_file(self.pid_file());
         }
     }
+
 }
 
 impl Drop for ModelManager {

@@ -5,8 +5,10 @@ Namelia for Windows
 
 はじめかた
 1. このフォルダを好きな場所（例: ドキュメント\Namelia）に置き、Namelia.exe を開きます。
-2. 初回はAIモデル（約1.3 GB）を自動でダウンロードします。2回目以降はネット接続なしで動きます。
-3. 画面右下の通知領域に Namelia のアイコンが出ます。ウィンドウを閉じても動き続けます。
+2. Microsoft Visual C++ ランタイム（x64）が見つからない場合、ダウンロードするか確認します。
+   「ダウンロード」を選ぶとMicrosoftの公式ダウンロードが開きます。取得したインストーラーを実行してください。
+3. 最初の命名で LFM3-Omni-2B（約1.4 GB）、最初の検索で d1-2B（約1.3 GB）をダウンロードします。設定で軽量モデルも選べます。
+4. 画面右下の通知領域に Namelia のアイコンが出ます。ウィンドウを閉じても動き続けます。
 
 できること
 - デスクトップ・ダウンロード・スクリーンショットのフォルダに増えた「Screenshot ...」「IMG_1234」などに自動で名前を付けます。
@@ -18,15 +20,16 @@ Namelia for Windows
 動作環境
 - Windows 10 / 11（64bit）
 - メモリ 8 GB 以上を推奨。GPU は使わず CPU と RAM だけで動きます（モデル使用中は約2 GB）。
-  設定の「モデル」で GPU を使うようにもできます。
+  GPUを使う場合は、別途用意したCUDA / Vulkan版の llama-server.exe を設定で指定してください。
 - 日本語の文字認識には Windows の日本語言語パック（OCR）が必要です（日本語版 Windows には入っています）。
-- 動画の形式変換を使う場合のみ ffmpeg が必要です（winget install ffmpeg）。
+- FFmpegを入れると、Omniが動画の音声も参照し、動画の形式変換もできます（winget install ffmpeg）。
 
 アンインストール
 1. 通知領域のアイコンから Namelia を終了します。
 2. このフォルダで「namelia-cli.exe uninstall」を実行すると、右クリックメニューとサインイン時の起動を削除します。
 3. フォルダと %APPDATA%\Namelia を削除します。
 
-同梱ソフトウェア
+ライセンスと同梱ソフトウェア
+- Namelia (MIT License) — LICENSE.txt
 - llama.cpp (MIT License) — llama フォルダ
 - AI モデル LiquidAI d1 (LFM Open License v1.0) は初回起動時に Hugging Face から取得されます。

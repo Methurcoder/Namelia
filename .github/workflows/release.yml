@@ -32,7 +32,7 @@ jobs:
           Get-ChildItem "$out/llama/llama-*-impl.dll" | Where-Object { $_.Name -ne "llama-server-impl.dll" } | Remove-Item
           Copy-Item packaging/THIRD_PARTY_NOTICES.txt "$out/THIRD_PARTY_NOTICES.txt"
           Copy-Item packaging/README-Windows.txt "$out/README.txt"
-          if (Test-Path LICENSE) { Copy-Item LICENSE "$out/LICENSE.txt" }
+          Copy-Item LICENSE "$out/LICENSE.txt"
           Compress-Archive -Path $out -DestinationPath dist/Namelia-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
@@ -47,11 +47,11 @@ jobs:
       - name: Test
         run: cargo test --release
       - name: Package
-        run: scripts/package-macos.sh
+        run: scripts/package-macos.sh --preview
       - uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: dist/Namelia-macOS.zip
+          path: dist/Namelia-macOS-Preview.zip
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -70,4 +70,4 @@ jobs:
           body_path: packaging/RELEASE_NOTES.md
           files: |
             dist/windows/Namelia-Windows-x64.zip
-            dist/macos/Namelia-macOS.zip
+            dist/macos/Namelia-macOS-Preview.zip

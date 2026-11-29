@@ -388,20 +388,24 @@ fn setup() -> Result<()> {
     println!(
         "ffmpeg: {}",
         if media::has_tool("ffmpeg") {
-            "ok (format conversion of videos)"
+            "ok (video audio analysis and format conversion)"
         } else if cfg!(windows) {
-            "not installed — optional, only needed to convert video formats (winget install ffmpeg)"
+            "not installed — videos use frames only; install for audio analysis and conversion (winget install ffmpeg)"
         } else {
             "missing — brew install ffmpeg (needed to convert video formats)"
         }
     );
     println!("GPU layers: {} ({})", cfg.model.gpu_layers, if cfg.model.gpu_layers == 0 { "CPU / RAM only" } else { "GPU" });
-    println!("model ({:?}): {} — loading (first run downloads it)…", cfg.mode, cfg.active_model().hf);
-    let m = model::ModelManager::new();
-    let t = std::time::Instant::now();
-    m.warm(&cfg)?;
-    println!("model ready in {:.1}s ✓", t.elapsed().as_secs_f32());
-    m.shutdown();
+    for (purpose, repo, manager) in [
+        ("naming", &cfg.title_model().hf, model::ModelManager::for_titles()),
+        ("search", &cfg.active_model().hf, model::ModelManager::new()),
+    ] {
+        println!("{purpose} model: {repo} — loading (first run downloads it)…");
+        let t = std::time::Instant::now();
+        manager.warm(&cfg)?;
+        println!("{purpose} model ready in {:.1}s", t.elapsed().as_secs_f32());
+        manager.shutdown();
+    }
     Ok(())
 }
 

@@ -612,7 +612,9 @@ impl NameliaApp {
                         Ok((prop, _)) => {
                             it.options = prop.options(max);
                             it.custom = it.options.first().map(|o| crate::fsutil::stem_of(Path::new(o))).unwrap_or_default();
-                            if prop.ctx.blank {
+                            if prop.ctx.title_error.is_some() {
+                                it.error = Some("生成AIで命名できなかったため、手動確認用の候補を表示しています。".into());
+                            } else if prop.ctx.blank {
                                 it.error = Some("映像が真っ暗なため、元の種類だけで名前を提案しています".into());
                             }
                         }
@@ -800,18 +802,22 @@ impl NameliaApp {
                     ui.add(egui::Slider::new(&mut c.model.max_images, 1..=8).text("モデルに見せる画像の上限"));
                 }
                 2 => {
-                    section(ui, "モデル");
+                    section(ui, "命名モデル");
+                    ui.radio_value(&mut c.naming_mode, Mode::Advanced, "LFM3-Omni-2B（画像・動画・音声）");
+                    ui.radio_value(&mut c.naming_mode, Mode::Standard, "LFM2.5-VL-450M（軽量・画像と動画フレーム）");
+                    section(ui, "検索モデル");
                     ui.radio_value(&mut c.mode, Mode::Advanced, "高精度（推奨）— d1-2B（約1.8 GB）");
                     ui.radio_value(&mut c.mode, Mode::Standard, "軽量 — d1-omni-600M（速い・約0.9 GB、1枚だけを探す検索は苦手）");
                     ui.weak("初めて使うモデルは自動でダウンロードされます。以降は完全にローカルで動作します。");
                     let warming = self.settings.warming.lock().unwrap().clone();
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(warming.as_deref() != Some("準備中…"), egui::Button::new("今すぐモデルを準備する")).clicked() {
+                        if ui.add_enabled(warming.as_deref() != Some("準備中…"), egui::Button::new("命名モデルを準備する")).clicked() {
                             let (core, slot) = (self.core.clone(), self.settings.warming.clone());
                             *slot.lock().unwrap() = Some("準備中…".into());
                             let ctx = ui.ctx().clone();
+                            let config = c.clone();
                             std::thread::spawn(move || {
-                                let r = core.model.warm(&core.cfg());
+                                let r = core.titles.warm(&config);
                                 *slot.lock().unwrap() = Some(match r {
                                     Ok(()) => "準備できました".into(),
                                     Err(e) => format!("失敗しました: {e:#}"),
@@ -850,7 +856,7 @@ impl NameliaApp {
                     ui.checkbox(&mut c.convert_on_extension_change, "拡張子を変更したら、ファイルの形式も変換する");
                     ui.weak("例：「写真.png」を「写真.jpg」に変えると中身もJPEGに変換します。変換前のファイルはバックアップされ、失敗した場合は元の形式と拡張子に戻します。");
                     if cfg!(windows) {
-                        ui.weak("動画の変換には ffmpeg が必要です（winget install ffmpeg）。");
+                        ui.weak("動画の音声解析と形式変換には ffmpeg が必要です（winget install ffmpeg）。");
                     }
                     section(ui, "バックアップ");
                     ui.add(egui::Slider::new(&mut c.backup_keep_days, 1..=365).text("変換前のファイルを保管する日数"));

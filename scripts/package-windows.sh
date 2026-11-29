@@ -21,7 +21,7 @@ find "$OUT/llama" -maxdepth 1 -name '*.exe' ! -name 'llama-server.exe' -delete
 find "$OUT/llama" -maxdepth 1 -name 'llama-*-impl.dll' ! -name 'llama-server-impl.dll' -delete
 cp packaging/THIRD_PARTY_NOTICES.txt "$OUT/THIRD_PARTY_NOTICES.txt"
 cp packaging/README-Windows.txt "$OUT/README.txt"
-[ -f LICENSE ] && cp LICENSE "$OUT/LICENSE.txt"
+cp LICENSE "$OUT/LICENSE.txt"
 rm -f dist/Namelia-Windows-x64.zip
 (cd dist && zip -qr Namelia-Windows-x64.zip Namelia-Windows-x64)
 ls -la dist/Namelia-Windows-x64.zip

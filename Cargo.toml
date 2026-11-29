@@ -63,7 +63,8 @@ tao = { version = "0.37", optional = true }
 windows = { version = "0.62", features = [
   "Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr",
   "Media_Editing", "Media_MediaProperties", "Storage", "Storage_Streams", "Storage_FileProperties",
-  "System_UserProfile", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading",
+  "System_UserProfile", "Win32_Foundation", "Win32_Storage_FileSystem",
+  "Win32_System_SystemInformation", "Win32_System_Threading",
   "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ] }
 winreg = "0.56"

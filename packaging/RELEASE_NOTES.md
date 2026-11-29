@@ -1,11 +1,11 @@
 # Namelia v0.2.0
 
-画像・動画にAIで名前を付け、自然な言葉で検索できる常駐アプリ。推論はすべてPCの中で動きます（LiquidAI d1 + llama.cpp）。
+画像・動画にAIで名前を付け、自然な言葉で検索できる常駐アプリ。推論はすべてPCの中で動きます（LiquidAI LFM3-Omni / d1 + llama.cpp）。
 
 ## ダウンロード
-- **Windows 10/11 (x64)**: `Namelia-Windows-x64.zip` — 展開して `Namelia.exe` を開くだけ。GPU 不要（CPU と RAM で動作）。
-- **macOS (Apple Silicon)**: `Namelia-macOS.zip` — `Namelia.app` を「アプリケーション」へ。`brew install llama.cpp` が必要です。
-  署名していないため、初回は右クリック →「開く」で起動してください。
+- **Windows 10/11 (x64)**: `Namelia-Windows-x64.zip` — 展開して `Namelia.exe` を開きます。Visual C++ ランタイム（x64）が見つからなければ、Microsoftからダウンロードするか確認します。AI推論は初期状態でCPUを使います。
+- **macOS（Apple Silicon・macOS 15以降）**: 公証済みの `Namelia-macOS.zip` が添付されている場合は、展開して `Namelia.app` を「アプリケーション」へ移動します。先に `brew install llama.cpp ffmpeg` を実行してください。
+- `Namelia-macOS-Preview.zip` はアドホック署名の開発版です。Gatekeeperが起動を止めた場合は、[Appleの案内](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac)を参照してください。
 
 ## 主な機能
 - スクリーンショット・写真・画面収録に自動で名前（例: `2026-11-29_ご請求書.png`、`2026-11-03_OpenAI_DevDay_2026_Sam_Altman.mov`）
@@ -15,11 +15,11 @@
 - 修正内容をローカルの学習データとして記録（SFT 用に書き出し可能）
 
 ## このリリースの変更
-- 既定モデルを d1-2B（高精度）に変更。軽量な d1-omni-600M も選べます
+- 既定の命名モデルは LFM3-Omni-2B。検索には d1-2B を使います。どちらにも軽量モデルがあります
 - 動画: イベント名を登壇者名より優先（「イベント名_人名」）、フレームをまたいで繰り返し出る文字（ロゴ・透かし）を重視
 - 真っ暗な動画は内容を推測せず、自動の名前変更もしない
 - 「紹介動画」はタイトルカードがはっきりある時だけ
 - Windows 版を追加（タスクトレイ、エクスプローラーの右クリック、RAM のみで動作）
 
 ## 必要なもの
-- 初回にモデルを Hugging Face から取得します（d1-2B: 約 1.3 GB）。モデルのライセンス: LFM Open License v1.0
+- 初回利用時にモデルを Hugging Face から取得します（命名の LFM3-Omni-2B は約 1.4 GB、検索の d1-2B は約 1.3 GB）。モデルのライセンス: LFM Open License v1.0

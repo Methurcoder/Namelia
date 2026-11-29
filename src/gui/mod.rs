@@ -181,11 +181,40 @@ pub fn launch(launch: Launch) -> Result<()> {
             core.log(format!("shell registration failed: {e:#}"));
         }
     }
+    #[cfg(windows)]
+    if crate::platform::missing_bundled_vc_runtime(&crate::model::llama_server_path(&core.cfg())) {
+        offer_vc_runtime_download();
+    }
     daemon::spawn_background(core.clone());
     let res = app::run(core.clone(), launch.action).context("desktop UI");
     core.model.shutdown();
+    core.titles.shutdown();
     drop(lock);
     res
+}
+
+#[cfg(windows)]
+fn offer_vc_runtime_download() {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+
+    let download = "ダウンロード";
+    let answer = MessageDialog::new()
+        .set_title("Namelia — AI推論の準備")
+        .set_description("AIで命名・検索するには Microsoft Visual C++ 再頒布可能パッケージ（x64）が必要です。Microsoft からダウンロードしますか？
+
+ダウンロード後にインストーラーを実行してください。「後で」を選ぶと、そのままNameliaを開きます。")
+        .set_level(MessageLevel::Info)
+        .set_buttons(MessageButtons::OkCancelCustom(download.into(), "後で".into()))
+        .show();
+    if answer == MessageDialogResult::Custom(download.into()) {
+        if crate::platform::open_vc_runtime_download().is_err() {
+            MessageDialog::new()
+                .set_title("Microsoftのダウンロードを開けませんでした")
+                .set_description(crate::platform::VC_RUNTIME_DOWNLOAD)
+                .set_level(MessageLevel::Warning)
+                .show();
+        }
+    }
 }
 
 /// Japanese-capable system font for egui (Yu Gothic / Meiryo on Windows, Hiragino on macOS).
