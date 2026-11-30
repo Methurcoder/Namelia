@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: Methurcoder.Namelia
+PackageVersion: 1.0.0
+PackageLocale: ja-JP
+Publisher: Methurcoder
+PublisherUrl: https://github.com/Methurcoder
+PackageName: Namelia
+PackageUrl: https://namelia.arils.jp/
+License: MIT
+LicenseUrl: https://github.com/Methurcoder/Namelia/blob/main/LICENSE
+ShortDescription: 画像・動画・PDF・音声に、ローカルAIが中身を見て名前を付け、自然な言葉で探せるようにします。
+Description: |-
+  Namelia は、デスクトップやダウンロードに増える「IMG_1234」「スクリーンショット…」「新規録音」のような名前のファイルに、PC の中だけで動く AI が中身を見て名前を付けます。
+  「去年の請求書」「海の写真」のような言葉で検索でき、すべての変更は履歴から元に戻せます。GPU は不要です。
+Tags:
+  - ai
+  - rename
+  - file-manager
+  - search
+  - ocr
+  - local-ai
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
