@@ -31,6 +31,8 @@ pub struct Hit {
 pub enum SearchMedia {
     Image,
     Video,
+    Document,
+    Audio,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -105,7 +107,11 @@ pub fn lexical(query: &str, text: &str) -> f32 {
 /// Very small intent hints so "動画" / "video" / "スクショ" restrict the kind.
 fn kind_hint(q: &str) -> Option<Kind> {
     let q = norm(q);
-    if ["動画", "ビデオ", "video", "movie", "録画", "画面収録", "clip"].iter().any(|k| q.contains(k)) {
+    if ["pdf", "書類", "資料", "文書", "ドキュメント", "document", "スプレッドシート", "word", "excel", "powerpoint"].iter().any(|k| q.contains(k)) {
+        Some(Kind::Document)
+    } else if ["音声", "録音", "ボイスメモ", "音楽", "audio", "recording", "voice memo", "podcast"].iter().any(|k| q.contains(k)) {
+        Some(Kind::Audio)
+    } else if ["動画", "ビデオ", "video", "movie", "録画", "画面収録", "clip"].iter().any(|k| q.contains(k)) {
         Some(Kind::Video)
     } else if ["写真", "画像", "スクショ", "スクリーンショット", "photo", "picture", "image", "screenshot"]
         .iter()
@@ -150,6 +156,8 @@ pub fn search(
     let hint = match scope.media {
         Some(SearchMedia::Image) => Some(Kind::Image),
         Some(SearchMedia::Video) => Some(Kind::Video),
+        Some(SearchMedia::Document) => Some(Kind::Document),
+        Some(SearchMedia::Audio) => Some(Kind::Audio),
         None => kind_hint(query),
     };
     let mut cands: Vec<Cand> = rows
@@ -162,10 +170,12 @@ pub fn search(
             let kind = match r.kind.as_deref() {
                 Some("image") => Kind::Image,
                 Some("video") => Kind::Video,
+                Some("document") => Kind::Document,
+                Some("audio") => Kind::Audio,
                 Some(_) => return None,
                 None => namer::kind_of(&r.path),
             };
-            if !matches!(kind, Kind::Image | Kind::Video) || hint.is_some_and(|h| h != kind) {
+            if !matches!(kind, Kind::Image | Kind::Video | Kind::Document | Kind::Audio) || hint.is_some_and(|h| h != kind) {
                 return None;
             }
             let lex = lexical(query, &row_text(&r)).clamp(0.0, 1.0);

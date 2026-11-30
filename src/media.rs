@@ -12,6 +12,7 @@ pub enum Kind {
     Image,
     Video,
     Audio,
+    Document,
     Other,
 }
 
@@ -21,6 +22,7 @@ impl Kind {
             Kind::Image => "image",
             Kind::Video => "video",
             Kind::Audio => "audio",
+            Kind::Document => "document",
             Kind::Other => "other",
         }
     }

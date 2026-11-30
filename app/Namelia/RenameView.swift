@@ -12,6 +12,7 @@ final class RenameItem: ObservableObject, Identifiable {
     @Published var loading = true
     @Published var error: String?
     @Published var result: String?
+    @Published var include = true
 
     init(url: URL) { self.url = url }
 
@@ -22,16 +23,40 @@ final class RenameItem: ObservableObject, Identifiable {
 final class RenameModel: ObservableObject {
     @Published var items: [RenameItem]
     @Published var applying = false
+    /// Bulk dry run of a folder: every file gets a checkbox and only checked ones are renamed.
+    let selectable: Bool
     var close: () -> Void = {}
 
-    init(urls: [URL]) { items = urls.map(RenameItem.init) }
+    init(urls: [URL], selectable: Bool = false) {
+        items = urls.map(RenameItem.init)
+        self.selectable = selectable
+    }
 
-    var ready: Bool { !applying && items.contains { !$0.loading && !$0.finalName.isEmpty && $0.result == nil } }
+    private var pending: [RenameItem] { items.filter { $0.include && $0.result == nil && !$0.loading && !$0.finalName.isEmpty } }
+    var ready: Bool { !applying && !pending.isEmpty }
+    var checkedCount: Int { items.filter { $0.include && $0.result == nil }.count }
+    var analyzedCount: Int { items.filter { !$0.loading }.count }
+
+    func setAll(_ on: Bool) {
+        for item in items where item.result == nil { item.include = on }
+        objectWillChange.send()
+    }
 
     func load() async {
+        // A few at a time: the model runs locally, and a large folder should not start
+        // dozens of analyses at once.
         await withTaskGroup(of: Void.self) { group in
-            for item in items {
+            var next = 0
+            let width = min(2, items.count)
+            for _ in 0..<width {
+                let item = items[next]; next += 1
                 group.addTask { await self.propose(item) }
+            }
+            while await group.next() != nil {
+                if next < items.count {
+                    let item = items[next]; next += 1
+                    group.addTask { await self.propose(item) }
+                }
             }
         }
     }
@@ -54,7 +79,7 @@ final class RenameModel: ObservableObject {
 
     func apply() async {
         applying = true
-        for item in items where item.result == nil && !item.finalName.isEmpty {
+        for item in pending {
             do {
                 let out = try await Engine.shared.run(["rename", item.url.path, "--to", item.finalName])
                 item.result = URL(fileURLWithPath: String(decoding: out, as: UTF8.self)
@@ -65,7 +90,7 @@ final class RenameModel: ObservableObject {
         }
         applying = false
         objectWillChange.send()
-        if items.allSatisfy({ $0.result != nil }) {
+        if items.allSatisfy({ $0.result != nil || !$0.include }) {
             try? await Task.sleep(nanoseconds: 600_000_000)
             close()
         }
@@ -77,10 +102,21 @@ struct RenameView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if model.selectable {
+                HStack {
+                    Text("名前の付け方を確認して、変えたいものだけチェックしてください。")
+                        .font(.callout)
+                    Spacer()
+                    Button("すべて選択") { model.setAll(true) }.buttonStyle(.link)
+                    Button("すべて解除") { model.setAll(false) }.buttonStyle(.link)
+                }
+                .padding(.horizontal, 18).padding(.vertical, 10)
+                Divider()
+            }
             ScrollView {
                 VStack(spacing: 14) {
                     ForEach(model.items) { item in
-                        RenameRow(item: item)
+                        RenameRow(item: item, selectable: model.selectable, onToggle: { model.objectWillChange.send() })
                         if item.id != model.items.last?.id { Divider() }
                     }
                 }
@@ -88,11 +124,17 @@ struct RenameView: View {
             }
             Divider()
             HStack {
-                Text("AI の候補から選ぶか、自分で入力できます。あとから「元の名前に戻す」で取り消せます。")
-                    .font(.caption).foregroundStyle(.secondary)
+                if model.selectable && model.analyzedCount < model.items.count {
+                    ProgressView(value: Double(model.analyzedCount), total: Double(model.items.count))
+                        .frame(width: 120)
+                    Text("\(model.analyzedCount) / \(model.items.count) 件を解析").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("AI の候補から選ぶか、自分で入力できます。あとから「変更の履歴」で取り消せます。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("キャンセル") { model.close() }.keyboardShortcut(.cancelAction)
-                Button("名前を変更") { Task { await model.apply() } }
+                Button(model.selectable ? "\(model.checkedCount)件の名前を変更" : "名前を変更") { Task { await model.apply() } }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!model.ready)
             }
@@ -104,10 +146,17 @@ struct RenameView: View {
 
 struct RenameRow: View {
     @ObservedObject var item: RenameItem
+    var selectable = false
+    var onToggle: () -> Void = {}
 
     var body: some View {
         HStack(alignment: .top, spacing: 14) {
-            Thumbnail(url: item.url, size: 84)
+            if selectable && item.result == nil {
+                Toggle("", isOn: Binding(get: { item.include }, set: { item.include = $0; onToggle() }))
+                    .toggleStyle(.checkbox).labelsHidden()
+                    .padding(.top, 30)
+            }
+            Thumbnail(url: item.url, size: selectable ? 64 : 84)
             VStack(alignment: .leading, spacing: 8) {
                 Text(item.url.lastPathComponent).font(.headline).lineLimit(1).truncationMode(.middle)
                 if item.loading {
@@ -139,5 +188,6 @@ struct RenameRow: View {
             }
             Spacer(minLength: 0)
         }
+        .opacity(selectable && !item.include && item.result == nil ? 0.45 : 1)
     }
 }

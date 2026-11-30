@@ -155,16 +155,69 @@ private struct GeneralTab: View {
 
 private struct NamingTab: View {
     @Binding var s: NameliaSettings
+
+    static let presets = ["{date}_{name}", "{ymd}_{name}", "{name}_{date}", "{name}"]
+
+    private var sep: String { s.wordSeparator ?? "_" }
+
+    /// The template; choosing one also turns the date on or off.
+    private var template: Binding<String> {
+        Binding(
+            get: { s.nameTemplate ?? "{date}_{name}" },
+            set: { t in
+                s.nameTemplate = t
+                s.datePrefix = t.contains("{date}") || t.contains("{ymd}")
+            })
+    }
+
+    private func setSeparator(_ new: String) {
+        // Presets follow the separator so "2026-11-29-請求書" style stays consistent.
+        let t = template.wrappedValue
+        if Self.presets.contains(t) || Self.presets.contains(t.replacingOccurrences(of: sep, with: "_")) {
+            template.wrappedValue = t.replacingOccurrences(of: "}\(sep){", with: "}\(new == " " ? "_" : new){")
+                .replacingOccurrences(of: "}_{", with: "}\(new == " " ? "_" : new){")
+        }
+        s.wordSeparator = new
+    }
+
+    static func sample(_ t: String, _ sep: String) -> String {
+        let name = ["請求書", "山田商店", "10月分"].joined(separator: sep)
+        let out = t.replacingOccurrences(of: "{date}", with: "2026-11-29")
+            .replacingOccurrences(of: "{ymd}", with: "20261129")
+            .replacingOccurrences(of: "{name}", with: name)
+        return out + ".pdf"
+    }
+
     var body: some View {
         Form {
-            Section("ファイル名") {
+            Section {
                 Picker("名前の言語", selection: $s.nameLanguage) {
                     Text("システムに合わせる").tag("auto")
                     Text("日本語").tag("ja")
                     Text("English").tag("en")
                 }
-                Toggle("先頭に撮影日を付ける（2026-11-29_…）", isOn: $s.datePrefix)
+                Picker("形式", selection: template) {
+                    ForEach(Self.presets, id: \.self) { t in
+                        Text(Self.sample(t, sep)).tag(t)
+                    }
+                    if !Self.presets.contains(template.wrappedValue) {
+                        Text("カスタム: \(Self.sample(template.wrappedValue, sep))").tag(template.wrappedValue)
+                    }
+                }
+                Picker("単語の区切り", selection: Binding(get: { sep }, set: { setSeparator($0) })) {
+                    Text("_ アンダースコア").tag("_")
+                    Text("- ハイフン").tag("-")
+                    Text("空白").tag(" ")
+                }
+                .pickerStyle(.segmented)
+                TextField("カスタム形式", text: template)
+                    .font(.system(.body, design: .monospaced))
                 Stepper("最大 \(s.nameMaxChars) 文字", value: $s.nameMaxChars, in: 20...120, step: 5)
+            } header: {
+                Text("ファイル名")
+            } footer: {
+                Text("{date} = 2026-11-29、{ymd} = 20261129、{name} = AIが付けた名前。日付は撮影日（なければ作成日）です。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("動画") {
                 Stepper("解析するフレーム数: \(s.videoFrames)", value: $s.videoFrames, in: 1...16)

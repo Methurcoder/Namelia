@@ -3,13 +3,15 @@ import AppKit
 import UniformTypeIdentifiers
 
 enum SearchMedia: String, CaseIterable {
-    case all, image, video
+    case all, image, video, document, audio
 
     var label: String {
         switch self {
-        case .all: "画像と動画"
+        case .all: "すべての種類"
         case .image: "画像のみ"
         case .video: "動画のみ"
+        case .document: "書類のみ"
+        case .audio: "音声のみ"
         }
     }
 }

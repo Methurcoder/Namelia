@@ -19,11 +19,14 @@ enum Page {
     Guide,
     Search,
     Rename,
+    History,
     Settings,
 }
 
 enum Msg {
     Do(Action),
+    Tidy,
+    History,
     Show,
     Undo,
     TogglePause,
@@ -103,7 +106,11 @@ fn make_thumb(path: &Path) -> Pixels {
         return Some(px);
     }
     let dir = tempfile::tempdir().ok()?;
-    let jpg = if crate::namer::kind_of(path) == crate::media::Kind::Video {
+    let kind = crate::namer::kind_of(path);
+    if kind == crate::media::Kind::Audio {
+        return None;
+    }
+    let jpg = if matches!(kind, crate::media::Kind::Video | crate::media::Kind::Document) {
         crate::platform::poster_frame(path, 192, dir.path()).ok().flatten()?
     } else {
         let out = dir.path().join("t.jpg");
@@ -160,6 +167,8 @@ struct RenameItem {
     loading: bool,
     error: Option<String>,
     result: Option<String>,
+    /// Bulk folder tidy: only checked files are renamed.
+    include: bool,
 }
 
 struct SettingsState {
@@ -184,6 +193,11 @@ pub struct NameliaApp {
     search: SearchState,
     rename: Arc<Mutex<Vec<RenameItem>>>,
     renaming: bool,
+    /// The rename page is a bulk dry run of a folder (checkboxes, "N件の名前を変更").
+    rename_selectable: bool,
+    rename_title: Option<String>,
+    history: Vec<crate::db::HistoryRow>,
+    history_note: Option<String>,
     settings: SettingsState,
     _tray: Option<TrayIcon>,
     status_item: MenuItem,
@@ -234,6 +248,9 @@ impl NameliaApp {
             &PredefinedMenuItem::separator(),
             &MenuItem::with_id("search", "検索…\tCtrl+Alt+N", true, None),
             &MenuItem::with_id("rename", "ファイルの名前を付け直す…", true, None),
+            &MenuItem::with_id("tidy", "フォルダをまとめて整理…", true, None),
+            &PredefinedMenuItem::separator(),
+            &MenuItem::with_id("history", "変更の履歴…", true, None),
             &MenuItem::with_id("undo", "直前の変更を元に戻す", true, None),
             &pause_item,
             &PredefinedMenuItem::separator(),
@@ -248,6 +265,8 @@ impl NameliaApp {
                 let msg = match e.id().0.as_str() {
                     "search" => Msg::Do(Action::Search(None)),
                     "rename" => Msg::Do(Action::Rename(vec![])),
+                    "tidy" => Msg::Tidy,
+                    "history" => Msg::History,
                     "undo" => Msg::Undo,
                     "pause" => Msg::TogglePause,
                     "guide" => Msg::Do(Action::Guide),
@@ -317,6 +336,10 @@ impl NameliaApp {
             },
             rename: Arc::new(Mutex::new(vec![])),
             renaming: false,
+            rename_selectable: false,
+            rename_title: None,
+            history: vec![],
+            history_note: None,
             settings: SettingsState {
                 saved_json: serde_json::to_string(&cfg).unwrap_or_default(),
                 cfg,
@@ -476,14 +499,18 @@ impl NameliaApp {
             }
             egui::ComboBox::from_id_salt("media")
                 .selected_text(match self.search.media {
-                    None => "画像と動画",
+                    None => "すべての種類",
                     Some(SearchMedia::Image) => "画像のみ",
                     Some(SearchMedia::Video) => "動画のみ",
+                    Some(SearchMedia::Document) => "書類のみ",
+                    Some(SearchMedia::Audio) => "音声のみ",
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.search.media, None, "画像と動画");
+                    ui.selectable_value(&mut self.search.media, None, "すべての種類");
                     ui.selectable_value(&mut self.search.media, Some(SearchMedia::Image), "画像のみ");
                     ui.selectable_value(&mut self.search.media, Some(SearchMedia::Video), "動画のみ");
+                    ui.selectable_value(&mut self.search.media, Some(SearchMedia::Document), "書類のみ");
+                    ui.selectable_value(&mut self.search.media, Some(SearchMedia::Audio), "音声のみ");
                 });
             egui::ComboBox::from_id_salt("order")
                 .selected_text(match self.search.order {
@@ -587,30 +614,67 @@ impl NameliaApp {
     // ---------------------------------------------------------------- rename
 
     fn start_rename(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        self.start_rename_with(ctx, paths, false, None);
+    }
+
+    /// Bulk dry run: list a folder's machine-named files with proposals and checkboxes.
+    fn tidy_folder(&mut self, ctx: &egui::Context) {
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("整理するフォルダを選択（まだ何も変更しません）")
+            .set_directory(dirs::desktop_dir().unwrap_or_default())
+            .pick_folder()
+        else {
+            return;
+        };
+        match self.core.scan_folder(&dir, true) {
+            Ok(files) if files.is_empty() => {
+                crate::platform::notify("名前を付け直すファイルは見つかりませんでした", "「IMG_1234」「スクリーンショット…」のような機械的な名前のファイルだけを対象にします。");
+            }
+            Ok(mut files) => {
+                files.truncate(200);
+                let title = format!("「{}」を整理 — {}件", crate::fsutil::name_of(&dir), files.len());
+                self.start_rename_with(ctx, files, true, Some(title));
+            }
+            Err(e) => crate::platform::notify("フォルダを読めませんでした", &format!("{e:#}")),
+        }
+    }
+
+    fn open_history(&mut self, ctx: &egui::Context) {
+        self.history = self.core.db.lock().unwrap().history(500, true).unwrap_or_default();
+        self.page = Page::History;
+        self.show(ctx);
+    }
+
+    fn start_rename_with(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, selectable: bool, title: Option<String>) {
         let mut items = self.rename.lock().unwrap();
         // Requests arriving while a batch is open (Explorer multi-select) are appended.
-        if self.page != Page::Rename || self.renaming || items.iter().all(|i| i.result.is_some()) {
+        if selectable || self.rename_selectable || self.page != Page::Rename || self.renaming || items.iter().all(|i| i.result.is_some()) {
             items.clear();
+            self.rename_selectable = selectable;
+            self.rename_title = title;
         }
         let start = items.len();
         for p in paths {
             if items.iter().any(|i| i.path == p) {
                 continue;
             }
-            items.push(RenameItem { path: p, options: vec![], choice: 0, custom: String::new(), loading: true, error: None, result: None });
+            items.push(RenameItem { path: p, options: vec![], choice: 0, custom: String::new(), loading: true, error: None, result: None, include: true });
         }
         let todo: Vec<(usize, PathBuf)> = items.iter().enumerate().skip(start).map(|(i, it)| (i, it.path.clone())).collect();
         drop(items);
-        for (i, p) in todo {
-            let (core, list, ctx) = (self.core.clone(), self.rename.clone(), ctx.clone());
-            std::thread::spawn(move || {
+        // Two workers: the model runs locally, so a big folder must not start dozens of analyses.
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(todo)));
+        for _ in 0..2 {
+            let (core, list, ctx, queue) = (self.core.clone(), self.rename.clone(), ctx.clone(), queue.clone());
+            std::thread::spawn(move || loop {
+                let Some((i, p)) = queue.lock().unwrap().pop_front() else { break };
                 let r = core.name_file(&p, false);
-                let max = core.cfg().name_max_chars;
+                let cfg = core.cfg();
                 let mut l = list.lock().unwrap();
                 if let Some(it) = l.get_mut(i).filter(|it| it.path == p) {
                     match r {
                         Ok((prop, _)) => {
-                            it.options = prop.options(max);
+                            it.options = prop.options(&cfg);
                             it.custom = it.options.first().map(|o| crate::fsutil::stem_of(Path::new(o))).unwrap_or_default();
                             if prop.ctx.title_error.is_some() {
                                 it.error = Some("生成AIで命名できなかったため、手動確認用の候補を表示しています。".into());
@@ -625,6 +689,7 @@ impl NameliaApp {
                     }
                     it.loading = false;
                 }
+                drop(l);
                 ctx.request_repaint();
             });
         }
@@ -642,7 +707,7 @@ impl NameliaApp {
                 .unwrap()
                 .iter()
                 .enumerate()
-                .filter(|(_, it)| it.result.is_none() && !it.loading)
+                .filter(|(_, it)| it.result.is_none() && !it.loading && it.include)
                 .map(|(i, it)| {
                     let name = if it.choice >= it.options.len() { it.custom.trim().to_string() } else { it.options[it.choice].clone() };
                     (i, it.path.clone(), name)
@@ -657,7 +722,7 @@ impl NameliaApp {
                     Err(e) => l[i].error = Some(format!("{e:#}")),
                 }
             }
-            let all = list.lock().unwrap().iter().all(|i| i.result.is_some());
+            let all = list.lock().unwrap().iter().all(|i| i.result.is_some() || !i.include);
             if all {
                 std::thread::sleep(Duration::from_millis(700));
                 let _ = tx.send(Msg::Do(Action::Background));
@@ -669,15 +734,34 @@ impl NameliaApp {
     fn rename_page(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let n = self.rename.lock().unwrap().len();
-        ui.heading(if n == 1 { "名前を付ける".to_string() } else { format!("{n}個のファイルに名前を付ける") });
+        let selectable = self.rename_selectable;
+        ui.heading(self.rename_title.clone().unwrap_or_else(|| if n == 1 { "名前を付ける".to_string() } else { format!("{n}個のファイルに名前を付ける") }));
+        if selectable {
+            ui.horizontal(|ui| {
+                ui.label("名前の付け方を確認して、変えたいものだけチェックしてください。");
+                if ui.link("すべて選択").clicked() {
+                    self.rename.lock().unwrap().iter_mut().for_each(|i| i.include = true);
+                }
+                if ui.link("すべて解除").clicked() {
+                    self.rename.lock().unwrap().iter_mut().for_each(|i| i.include = false);
+                }
+            });
+        }
         let mut ready = false;
         let busy = self.renaming && self.rename.lock().unwrap().iter().any(|i| i.result.is_none() && i.error.is_none());
         egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 52.0).show(ui, |ui| {
             let mut items = self.rename.lock().unwrap();
             for it in items.iter_mut() {
                 ui.horizontal(|ui| {
-                    thumb(ui, &mut self.thumbs, &it.path, 84.0);
+                    if selectable && it.result.is_none() {
+                        ui.checkbox(&mut it.include, "");
+                    }
+                    thumb(ui, &mut self.thumbs, &it.path, if selectable { 64.0 } else { 84.0 });
                     ui.vertical(|ui| {
+                        if selectable && !it.include && it.result.is_none() {
+                            ui.weak(crate::fsutil::name_of(&it.path));
+                            return;
+                        }
                         ui.label(RichText::new(crate::fsutil::name_of(&it.path)).strong());
                         if it.loading {
                             ui.horizontal(|ui| {
@@ -696,7 +780,7 @@ impl NameliaApp {
                                 it.choice = custom;
                                 ui.add(egui::TextEdit::singleline(&mut it.custom).hint_text("新しい名前（拡張子は自動）").desired_width(360.0));
                             }
-                            ready = true;
+                            ready |= it.include;
                         }
                         if let Some(e) = &it.error {
                             ui.colored_label(Color32::from_rgb(220, 80, 60), e);
@@ -707,9 +791,19 @@ impl NameliaApp {
             }
         });
         ui.horizontal(|ui| {
-            ui.weak("AI の候補から選ぶか、自分で入力できます。あとから「元の名前に戻す」で取り消せます。");
+            let (done, checked) = {
+                let l = self.rename.lock().unwrap();
+                (l.iter().filter(|i| !i.loading).count(), l.iter().filter(|i| i.include && i.result.is_none()).count())
+            };
+            if selectable && done < n {
+                ui.spinner();
+                ui.weak(format!("{done} / {n} 件を解析"));
+            } else {
+                ui.weak("AI の候補から選ぶか、自分で入力できます。あとから「履歴」で取り消せます。");
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let go = egui::Button::new(RichText::new("名前を変更").color(Color32::WHITE)).fill(ACCENT);
+                let label = if selectable { format!("{checked}件の名前を変更") } else { "名前を変更".into() };
+                let go = egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(ACCENT);
                 if ui.add_enabled(ready && !busy, go).clicked() || (ready && !busy && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command)) {
                     self.apply_rename(&ctx);
                 }
@@ -720,6 +814,65 @@ impl NameliaApp {
                 }
             });
         });
+    }
+
+    // ---------------------------------------------------------------- history
+
+    fn history_page(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("変更の履歴");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("再読み込み").clicked() {
+                    self.history = self.core.db.lock().unwrap().history(500, true).unwrap_or_default();
+                }
+            });
+        });
+        ui.weak("Nameliaが変えた名前や形式は、すべてここから元に戻せます。ファイルを上書きすることはありません。");
+        if let Some(n) = &self.history_note {
+            ui.colored_label(Color32::from_rgb(220, 80, 60), n);
+        }
+        ui.separator();
+        if self.history.is_empty() {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| ui.weak("まだ変更はありません"));
+            return;
+        }
+        let mut restore = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for h in &self.history {
+                ui.horizontal(|ui| {
+                    let from = crate::fsutil::name_of(&h.from_path);
+                    let to = crate::fsutil::name_of(&h.to_path);
+                    ui.vertical(|ui| {
+                        let line = format!("{from}  →  {to}");
+                        if h.undone { ui.weak(line) } else { ui.label(RichText::new(line).strong()) };
+                        let when = chrono::DateTime::from_timestamp(h.ts, 0)
+                            .map(|d| d.with_timezone(&chrono::Local).format("%m/%d %H:%M").to_string())
+                            .unwrap_or_default();
+                        let kind = if h.action == "convert" { "形式を変換" } else { "名前を変更" };
+                        ui.weak(format!("{when} · {kind} · {}", parent_display(&h.to_path)));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if h.undone {
+                            ui.weak("元に戻しました");
+                        } else {
+                            if ui.button("元に戻す").clicked() {
+                                restore = Some(h.id);
+                            }
+                            if ui.button("場所を開く").clicked() {
+                                let cur = self.core.db.lock().unwrap().by_id(h.file_id).ok().flatten().map(|r| r.path).unwrap_or(h.to_path.clone());
+                                crate::platform::reveal(&cur);
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+            }
+        });
+        if let Some(id) = restore {
+            self.history_note = self.core.restore_entry(id).err().map(|e| format!("{e:#}"));
+            self.history = self.core.db.lock().unwrap().history(500, true).unwrap_or_default();
+        }
     }
 
     // ---------------------------------------------------------------- settings
@@ -795,7 +948,33 @@ impl NameliaApp {
                             ui.selectable_value(&mut c.name_language, NameLang::Ja, "日本語");
                             ui.selectable_value(&mut c.name_language, NameLang::En, "English");
                         });
-                    ui.checkbox(&mut c.date_prefix, "先頭に撮影日を付ける（2026-11-29_…）");
+                    let sample = |t: &str, sep: &str| {
+                        let name = ["請求書", "山田商店", "10月分"].join(sep);
+                        format!("{}.pdf", t.replace("{date}", "2026-11-29").replace("{ymd}", "20261129").replace("{name}", &name))
+                    };
+                    let presets = ["{date}_{name}", "{ymd}_{name}", "{name}_{date}", "{name}"];
+                    let before = c.name_template.clone();
+                    egui::ComboBox::from_label("形式")
+                        .selected_text(sample(&c.name_template, &c.word_separator))
+                        .show_ui(ui, |ui| {
+                            for t in presets {
+                                ui.selectable_value(&mut c.name_template, t.to_string(), sample(t, &c.word_separator));
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        ui.label("単語の区切り");
+                        for (v, l) in [("_", "_ アンダースコア"), ("-", "- ハイフン"), (" ", "空白")] {
+                            ui.selectable_value(&mut c.word_separator, v.to_string(), l);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("カスタム形式");
+                        ui.add(egui::TextEdit::singleline(&mut c.name_template).font(egui::TextStyle::Monospace).desired_width(220.0));
+                    });
+                    ui.weak("{date} = 2026-11-29、{ymd} = 20261129、{name} = AIが付けた名前");
+                    if c.name_template != before {
+                        c.date_prefix = crate::fsutil::template_has_date(&c.name_template);
+                    }
                     ui.add(egui::Slider::new(&mut c.name_max_chars, 20..=120).text("最大文字数"));
                     section(ui, "動画");
                     ui.add(egui::Slider::new(&mut c.video_frames, 1..=16).text("解析するフレーム数"));
@@ -924,6 +1103,14 @@ impl NameliaApp {
             ui.weak(body);
             ui.add_space(6.0);
         };
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(RichText::new("まずは、散らかったフォルダから").strong().size(15.0));
+            ui.weak("デスクトップやダウンロードから「IMG_1234」「スクリーンショット…」のようなファイルを探し、AIが付ける名前を一覧で見せます。チェックしたものだけ変更され、あとから「履歴」でいつでも戻せます。");
+            if ui.add(egui::Button::new(RichText::new("フォルダを整理してみる…").color(Color32::WHITE).size(15.0)).fill(ACCENT)).clicked() {
+                self.tidy_folder(&ctx);
+            }
+        });
+        ui.add_space(6.0);
         item(ui, if cfg!(windows) { "タスクバーの通知領域" } else { "メニューバー" },
             "通知領域のNameliaアイコンを右クリックすると、検索、直前の変更の取り消し、監視の一時停止、設定ができます。左クリックでこの画面を開きます。ウィンドウを閉じてもNameliaは通知領域で動き続けます。");
         item(ui, "ファイルの名前を付け直す",
@@ -968,6 +1155,11 @@ impl NameliaApp {
                     }
                 }
                 Msg::Do(a) => self.handle(ctx, a),
+                Msg::Tidy => {
+                    self.show(ctx);
+                    self.tidy_folder(ctx);
+                }
+                Msg::History => self.open_history(ctx),
                 Msg::Show => self.show(ctx),
                 Msg::Undo => {
                     let core = self.core.clone();
@@ -1010,8 +1202,9 @@ fn parent_display(p: &Path) -> String {
 
 fn pick_media_files() -> Vec<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("名前を付ける画像・動画")
-        .add_filter("画像・動画", &["jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff", "avif", "mp4", "mov", "m4v", "webm", "mkv", "avi", "wmv"])
+        .set_title("名前を付けるファイル")
+        .add_filter("画像・動画・書類・音声", &["jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff", "avif", "mp4", "mov", "m4v", "webm", "mkv", "avi", "wmv",
+            "pdf", "docx", "pptx", "xlsx", "mp3", "m4a", "wav", "aac", "flac", "ogg", "opus", "aiff", "wma"])
         .pick_files()
         .unwrap_or_default()
 }
@@ -1054,8 +1247,11 @@ impl eframe::App for NameliaApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Namelia").strong().size(16.0));
                 ui.separator();
-                for (p, t) in [(Page::Guide, "使い方"), (Page::Search, "検索"), (Page::Rename, "名前を付ける"), (Page::Settings, "設定")] {
+                for (p, t) in [(Page::Guide, "使い方"), (Page::Search, "検索"), (Page::Rename, "名前を付ける"), (Page::History, "履歴"), (Page::Settings, "設定")] {
                     if ui.selectable_label(self.page == p, t).clicked() {
+                        if p == Page::History {
+                            self.history = self.core.db.lock().unwrap().history(500, true).unwrap_or_default();
+                        }
                         if p == Page::Settings {
                             self.reload_settings();
                         }
@@ -1073,6 +1269,7 @@ impl eframe::App for NameliaApp {
         });
         egui::CentralPanel::default().show(ui, |ui| match self.page {
             Page::Guide => self.guide_page(ui),
+            Page::History => self.history_page(ui),
             Page::Search => self.search_page(ui),
             Page::Rename => {
                 if self.rename.lock().unwrap().is_empty() {

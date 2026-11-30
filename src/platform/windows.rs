@@ -203,7 +203,32 @@ pub fn sample_video(src: &Path, count: usize, max: u32, dir: &Path) -> Result<Ve
     Ok(out)
 }
 
+/// First page of a PDF as a PNG (Windows.Data.Pdf).
+pub fn render_pdf_page(src: &Path, max: u32, out: &Path) -> Result<PathBuf> {
+    use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
+    use windows::Storage::Streams::InMemoryRandomAccessStream;
+    let file = StorageFile::GetFileFromPathAsync(&winrt_path(src)?)?.join()?;
+    let doc = PdfDocument::LoadFromFileAsync(&file)?.join()?;
+    if doc.PageCount()? == 0 {
+        bail!("empty PDF");
+    }
+    let page = doc.GetPage(0)?;
+    let size = page.Size()?;
+    let scale = max as f32 / size.Width.max(size.Height).max(1.0);
+    let opts = PdfPageRenderOptions::new()?;
+    opts.SetDestinationWidth(((size.Width * scale) as u32).max(1))?;
+    opts.SetDestinationHeight(((size.Height * scale) as u32).max(1))?;
+    let stream = InMemoryRandomAccessStream::new()?;
+    page.RenderWithOptionsToStreamAsync(&stream, &opts)?.join()?;
+    let img = stream_to_image(&stream.cast()?)?;
+    img.save(out)?;
+    Ok(out.to_path_buf())
+}
+
 pub fn poster_frame(src: &Path, max: u32, dir: &Path) -> Result<Option<PathBuf>> {
+    if crate::document::ext_lower(src).as_deref() == Some("pdf") {
+        return render_pdf_page(src, max, &dir.join("page1.png")).map(Some);
+    }
     Ok(sample_video(src, 1, max, dir)?.into_iter().next().map(|f| f.path))
 }
 
@@ -350,7 +375,9 @@ pub fn register_shell(gui_exe: &Path) -> Result<()> {
     use winreg::RegKey;
     let hk = RegKey::predef(HKEY_CURRENT_USER);
     let exe = gui_exe.display().to_string();
-    for class in ["image", "video"] {
+    // Images, videos and audio by perceived type; documents by extension.
+    let classes = ["image", "video", "audio", ".pdf", ".docx", ".pptx", ".xlsx"];
+    for class in classes {
         for (verb, label, arg, icon) in [
             ("NameliaRename", "Nameliaで名前を付ける…", "--rename", "imageres.dll,-5306"),
             ("NameliaRestore", "Nameliaで元の名前に戻す", "--restore", "imageres.dll,-5315"),
@@ -375,7 +402,7 @@ pub fn unregister_shell() {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
     let hk = RegKey::predef(HKEY_CURRENT_USER);
-    for class in ["image", "video"] {
+    for class in ["image", "video", "audio", ".pdf", ".docx", ".pptx", ".xlsx"] {
         for verb in ["NameliaRename", "NameliaRestore"] {
             let _ = hk.delete_subkey_all(format!(r"Software\Classes\SystemFileAssociations\{class}\shell\{verb}"));
         }

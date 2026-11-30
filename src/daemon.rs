@@ -173,7 +173,7 @@ pub fn name_json(cfg: &crate::config::Config, prop: &crate::namer::Proposal, new
     json!({
         "name": prop.file_name(),
         "new_path": new,
-        "options": prop.options(cfg.name_max_chars),
+        "options": prop.options(&cfg),
         "ctx": prop.ctx,
     })
 }

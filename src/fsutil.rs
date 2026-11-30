@@ -12,28 +12,71 @@ pub fn nfc(s: &str) -> String {
 
 /// Make a string safe as a filename stem (keeps Japanese), NFC, max `max` chars.
 pub fn sanitize(s: &str, max: usize) -> String {
+    sanitize_sep(s, max, "_")
+}
+
+/// Like [`sanitize`], joining words with `sep` ("_", "-" or " ").
+pub fn sanitize_sep(s: &str, max: usize, sep: &str) -> String {
+    let sep = match sep {
+        "-" => '-',
+        " " => ' ',
+        _ => '_',
+    };
+    let is_sep = |c: char| c == '_' || c == '-' || c == ' ';
     let mut out = String::new();
     let mut last_sep = false;
     for c in nfc(s).chars() {
         let bad = c.is_control() || matches!(c, '/' | ':' | '\\' | '*' | '?' | '"' | '<' | '>' | '|');
-        if bad || c.is_whitespace() || c == '\u{3000}' {
+        if bad || c.is_whitespace() || c == '\u{3000}' || (c == '_' && sep != '_') {
             if !last_sep && !out.is_empty() {
-                out.push('_');
+                out.push(sep);
                 last_sep = true;
             }
             continue;
         }
+        if c == sep && last_sep {
+            continue;
+        }
         out.push(c);
-        last_sep = c == '_';
+        last_sep = c == sep;
     }
     let trimmed: String = out
-        .trim_matches(|c: char| c == '_' || c == '.' || c == '-' || c == ' ')
+        .trim_matches(|c: char| is_sep(c) || c == '.')
         .chars()
         .take(max)
         .collect();
-    trimmed
-        .trim_end_matches(|c: char| c == '_' || c == '.' || c == '-')
-        .to_string()
+    trimmed.trim_end_matches(|c: char| is_sep(c) || c == '.').to_string()
+}
+
+/// Whether a naming template uses the date.
+pub fn template_has_date(template: &str) -> bool {
+    template.contains("{date}") || template.contains("{ymd}")
+}
+
+/// Build a file stem from the naming template: `{date}` (2026-11-29), `{ymd}` (20261129)
+/// and `{name}`. Without a date, the date token and the separator next to it are dropped.
+pub fn compose_stem(template: &str, sep: &str, date: Option<&str>, title: &str, max: usize) -> String {
+    let template = if template.contains("{name}") { template } else { "{date}_{name}" };
+    let mut t = template.to_string();
+    match date {
+        Some(d) => {
+            t = t.replace("{date}", d).replace("{ymd}", &d.replace('-', ""));
+        }
+        None => {
+            let after = Regex::new(r"\{(?:date|ymd)\}[ _.\-]?").unwrap();
+            let before = Regex::new(r"[ _.\-]?\{(?:date|ymd)\}").unwrap();
+            t = before.replace_all(&after.replace_all(&t, ""), "").into_owned();
+        }
+    }
+    let fixed = t.replace("{name}", "").chars().count();
+    let body = sanitize_sep(title, max.saturating_sub(fixed).max(8), sep);
+    let stem = t.replace("{name}", &body);
+    // Keep the result a valid file name even with odd templates.
+    let stem: String = stem
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | ':' | '\\' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    stem.trim_matches(|c: char| c == ' ' || c == '.' || c == '_' || c == '-').to_string()
 }
 
 /// Canonical absolute path without Windows' `\\?\` verbatim prefix (so it matches watcher paths).
@@ -130,6 +173,10 @@ pub fn is_generic_name(stem: &str) -> bool {
             r"^\d{4,}$",
             r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
             r"(?i)^[0-9a-f]{16,}$",
+            // recordings
+            r"(?i)^(新規録音|録音|ボイスメモ|音声メモ|new recording|voice memo|voice|audio|recording|memo|rec|track|ptt)( ?\(\d+\)|[ _-]?\d+)*( のコピー| copy)?$",
+            // documents
+            r"(?i)^(document|doc|文書|ドキュメント|presentation|プレゼンテーション|book|spreadsheet|ブック|scan|スキャン|scanned|untitled document|untitled presentation|untitled spreadsheet|無題のドキュメント|無題のプレゼンテーション|無題のスプレッドシート|新しい microsoft word 文書|microsoft word 文書|attachment|添付ファイル)( ?\(\d+\)|[ _-]?\d+)*( のコピー| copy)?$",
             r"^[A-Za-z0-9_-]{20,}$",
         ]
         .iter()
@@ -177,6 +224,12 @@ mod tests {
             "名称未設定",
             "20261129_101112",
             "8f14e45f-ceea-467a-9575-1b2c3d4e5f60",
+            "新規録音 12",
+            "New Recording 3",
+            "Document1",
+            "無題のドキュメント",
+            "scan0001",
+            "Book1",
             "a1b2c3d4e5f6a7b8c9d0",
             "1234567",
         ] {
@@ -192,5 +245,12 @@ mod tests {
         assert_eq!(sanitize("a\u{3000}b", 60), "a_b");
         assert_eq!(sanitize("...hidden", 60), "hidden");
         assert_eq!(sanitize("あいうえおかきくけこ", 5), "あいうえお");
+        assert_eq!(sanitize_sep("請求書 株式会社サンプル商事", 60, "-"), "請求書-株式会社サンプル商事");
+        assert_eq!(sanitize_sep("Quarterly_Sales Report", 60, " "), "Quarterly Sales Report");
+        assert_eq!(compose_stem("{date}_{name}", "_", Some("2026-11-29"), "ご請求書", 60), "2026-11-29_ご請求書");
+        assert_eq!(compose_stem("{date}_{name}", "_", None, "ご請求書", 60), "ご請求書");
+        assert_eq!(compose_stem("{name}_{date}", "_", None, "ご請求書", 60), "ご請求書");
+        assert_eq!(compose_stem("{name} ({ymd})", "-", Some("2026-11-29"), "Sales report", 60), "Sales-report (20261129)");
+        assert_eq!(compose_stem("{name}", "_", Some("2026-11-29"), "a b", 60), "a_b");
     }
 }

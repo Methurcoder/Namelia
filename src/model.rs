@@ -116,7 +116,7 @@ fn kill_stale(pid_file: &Path) {
 }
 
 /// The llama-server binary: an explicit path, one bundled next to the app (Windows zip:
-/// `llama\llama-server.exe`), PATH, or Homebrew's location (GUI apps get a minimal PATH).
+/// `llama\llama-server.exe`; macOS app: `Contents/MacOS/llama/llama-server`), PATH, or Homebrew's location (GUI apps get a minimal PATH).
 pub fn llama_server_path(cfg: &Config) -> std::path::PathBuf {
     let configured = std::path::PathBuf::from(&cfg.model.llama_server);
     if configured.is_absolute() {
@@ -253,7 +253,7 @@ impl ModelManager {
             format!(
                 "could not start `{}` — {}",
                 llama_server_path(cfg).display(),
-                if cfg!(windows) { "reinstall Namelia (llama\\llama-server.exe is missing)" } else { "install llama.cpp >= v1.0.0 (`brew install llama.cpp`)" }
+                if cfg!(windows) { "reinstall Namelia (llama\\llama-server.exe is missing)" } else { "reinstall Namelia (Namelia.app/Contents/MacOS/llama/llama-server is missing), or install llama.cpp >= v1.0.0" }
             )
         })?;
         let _ = std::fs::write(&pid_file, child.id().to_string());

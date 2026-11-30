@@ -58,5 +58,9 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Folder that holds the running executable (bundled helpers live next to it on Windows).
 pub fn exe_dir() -> Option<std::path::PathBuf> {
-    std::env::current_exe().ok()?.parent().map(|p| p.to_path_buf())
+    let exe = std::env::current_exe().ok()?;
+    // Package managers (winget portable, Homebrew) start us through a link: the bundled
+    // llama folder sits next to the real file.
+    let exe = crate::fsutil::canon(&exe).unwrap_or(exe);
+    exe.parent().map(|p| p.to_path_buf())
 }

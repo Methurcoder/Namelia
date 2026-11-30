@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 /// Spotlight / Shortcuts / Siri: 「Nameliaで検索」 with the query typed right in Spotlight.
 struct SearchFilesIntent: AppIntent {
     static let title: LocalizedStringResource = "Nameliaで検索"
-    static let description = IntentDescription("画像・動画を自然な言葉で検索します。")
+    static let description = IntentDescription("画像・動画・書類・音声を自然な言葉で検索します。")
     static let openAppWhenRun: Bool = true
 
     @Parameter(title: "検索内容", requestValueDialog: "何を探しますか？")
@@ -27,7 +27,7 @@ struct RenameFilesIntent: AppIntent {
     static let description = IntentDescription("AI が提案する名前から選んでファイル名を変更します。")
     static let openAppWhenRun: Bool = true
 
-    @Parameter(title: "ファイル", supportedContentTypes: [.image, .movie])
+    @Parameter(title: "ファイル", supportedContentTypes: [.image, .movie, .audio, .pdf])
     var files: [IntentFile]
 
     @MainActor

@@ -126,17 +126,12 @@ impl Core {
                 })
         };
         if let Some((d, ctx)) = dup {
-            let date = if cfg.date_prefix {
+            let date = if cfg.wants_date() {
                 d.capture_date.or_else(|| media::capture_date(path))
             } else {
                 None
             };
-            let budget = cfg.name_max_chars.saturating_sub(if date.is_some() { 11 } else { 0 }).max(8);
-            let body = fsutil::sanitize(&ctx.chosen, budget);
-            let stem = match &date {
-                Some(dt) => format!("{dt}_{body}"),
-                None => body,
-            };
+            let stem = cfg.stem_for(date.as_deref(), &ctx.chosen);
             return Ok((
                 Proposal {
                     stem,
@@ -207,7 +202,7 @@ impl Core {
             (Some(g), Some(c)) if g.eq_ignore_ascii_case(c) => (stem_of(given), Some(c.clone())),
             _ => (name.trim().to_string(), cur_ext.clone()),
         };
-        let stem = fsutil::sanitize(&stem, cfg.name_max_chars.max(8) + 20);
+        let stem = fsutil::sanitize_sep(&stem, cfg.name_max_chars.max(8) + 20, &cfg.word_separator);
         if stem.is_empty() {
             bail!("empty name");
         }
@@ -225,7 +220,7 @@ impl Core {
             .as_deref()
             .and_then(|c| serde_json::from_str::<NamingCtx>(c).ok())
             .map(|c| c.chosen);
-        let is_model = model_choice.as_deref().map(|c| stem.ends_with(&fsutil::sanitize(c, 200))).unwrap_or(false);
+        let is_model = model_choice.as_deref().map(|c| stem.contains(&fsutil::sanitize_sep(c, 200, &cfg.word_separator))).unwrap_or(false);
         db.set_auto_name(row.id, is_model.then(|| name_of(&target)).as_deref())?;
         if cfg.collect_feedback && !is_model && row.naming_ctx.is_some() {
             let _ = db.add_feedback(
@@ -309,6 +304,39 @@ impl Core {
             cur = target;
         }
         Ok(cur)
+    }
+
+    /// Undo one history entry and everything done to the same file after it.
+    pub fn restore_entry(&self, hid: i64) -> Result<PathBuf> {
+        let all = self.db.lock().unwrap().history(100_000, false)?;
+        let h = all.iter().find(|h| h.id == hid).context("this change was already undone or is unknown")?;
+        let mut out = h.to_path.clone();
+        for later in all.iter().filter(|x| x.file_id == h.file_id && x.id >= hid) {
+            out = self.undo_entry(later)?;
+        }
+        Ok(out)
+    }
+
+    /// Files in `dir` (not its subfolders) that Namelia can name, for a bulk dry run.
+    /// With `only_generic`, files that already have a human-made name are skipped.
+    pub fn scan_folder(&self, dir: &Path, only_generic: bool) -> Result<Vec<PathBuf>> {
+        let mut out = vec![];
+        for e in std::fs::read_dir(dir)?.flatten() {
+            let p = e.path();
+            if fsutil::is_hidden_or_partial(&p) || !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            if !matches!(namer::kind_of(&p), Kind::Image | Kind::Video | Kind::Document | Kind::Audio) {
+                continue;
+            }
+            if only_generic && !fsutil::is_generic_name(&stem_of(&p)) {
+                continue;
+            }
+            out.push(p);
+        }
+        // Newest first: what the user just made is what they recognise.
+        out.sort_by_key(|p| std::cmp::Reverse(std::fs::metadata(p).and_then(|m| m.modified()).ok()));
+        Ok(out)
     }
 
     /// Undo the most recent `n` operations.
@@ -468,7 +496,7 @@ impl Core {
             return Ok(());
         }
         let kind = namer::kind_of(path);
-        if !matches!(kind, Kind::Image | Kind::Video) {
+        if !matches!(kind, Kind::Image | Kind::Video | Kind::Document | Kind::Audio) {
             return Ok(());
         }
         if cfg.rename_only_generic_names && !fsutil::is_generic_name(&stem_of(path)) {

@@ -18,6 +18,7 @@ final class Windows {
             let content = NSHostingView(rootView: GuideView(
                 state: .shared,
                 chooseFiles: { [weak self] in self?.chooseFilesToRename(fromGuide: true) },
+                tidy: { [weak self] in self?.tidyFolder() },
                 search: { [weak self] in self?.showSearch() },
                 settings: { [weak self] in self?.showSettings() }
             ))
@@ -40,7 +41,7 @@ final class Windows {
         let panel = NSOpenPanel()
         panel.title = "名前を付け直すファイルを選択"
         panel.prompt = "候補を見る"
-        panel.allowedContentTypes = [.image, .movie]
+        panel.allowedContentTypes = [.image, .movie, .audio, .pdf] + ["docx", "pptx", "xlsx"].compactMap { UTType(filenameExtension: $0) }
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
         renamePicker = panel
@@ -98,14 +99,71 @@ final class Windows {
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
-    func showRename(_ urls: [URL]) {
+    private var historyWindow: NSWindow?
+    private let historyModel = HistoryModel()
+
+    func showHistory() {
+        if historyWindow == nil {
+            let w = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+                styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                backing: .buffered, defer: false)
+            w.title = "変更の履歴"
+            w.isReleasedWhenClosed = false
+            w.contentView = NSHostingView(rootView: HistoryView(model: historyModel))
+            w.center()
+            historyWindow = w
+        } else {
+            Task { await historyModel.load() }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        historyWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Bulk dry run: list the machine-named files of a folder, preview names, apply checked ones.
+    func tidyFolder(_ folder: URL? = nil) {
+        guard let folder else {
+            let panel = NSOpenPanel()
+            panel.title = "整理するフォルダを選択"
+            panel.message = "「IMG_1234」「スクリーンショット…」のような機械的な名前のファイルを探して、名前の候補を一覧にします。まだ何も変更しません。"
+            panel.prompt = "候補を見る"
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.directoryURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+            NSApp.activate(ignoringOtherApps: true)
+            panel.begin { [weak self] r in
+                if r == .OK, let u = panel.url { self?.tidyFolder(u) }
+            }
+            return
+        }
+        Task {
+            do {
+                let paths = try await Engine.shared.json([String].self, ["scan", "--json", folder.path])
+                if paths.isEmpty {
+                    let a = NSAlert()
+                    a.messageText = "名前を付け直すファイルは見つかりませんでした"
+                    a.informativeText = "「\(folder.lastPathComponent)」には「IMG_1234」「スクリーンショット…」のような機械的な名前の画像・動画・書類・音声がありません。"
+                    a.runModal()
+                    return
+                }
+                let limit = 200
+                showRename(paths.prefix(limit).map { URL(fileURLWithPath: $0) }, selectable: true,
+                           title: "「\(folder.lastPathComponent)」を整理 — \(min(paths.count, limit))件")
+            } catch {
+                let a = NSAlert(error: error)
+                a.runModal()
+            }
+        }
+    }
+
+    func showRename(_ urls: [URL], selectable: Bool = false, title: String? = nil) {
         guard !urls.isEmpty else { return }
-        let model = RenameModel(urls: urls)
+        let model = RenameModel(urls: urls, selectable: selectable)
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 620, height: min(160 + 150 * urls.count, 640)),
+            contentRect: NSRect(x: 0, y: 0, width: 660, height: min(160 + 150 * urls.count, selectable ? 720 : 640)),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered, defer: false)
-        w.title = urls.count == 1 ? "名前を付ける" : "\(urls.count)個のファイルに名前を付ける"
+        w.title = title ?? (urls.count == 1 ? "名前を付ける" : "\(urls.count)個のファイルに名前を付ける")
         w.isReleasedWhenClosed = false
         model.close = { [weak w] in w?.close() }
         w.contentView = NSHostingView(rootView: RenameView(model: model))

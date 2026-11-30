@@ -3,6 +3,7 @@ import SwiftUI
 struct GuideView: View {
     @ObservedObject var state: AppState
     let chooseFiles: () -> Void
+    let tidy: () -> Void
     let search: () -> Void
     let settings: () -> Void
 
@@ -12,17 +13,31 @@ struct GuideView: View {
                 .font(.title2.bold())
                 .accessibilityAddTraits(.isHeader)
 
+            VStack(alignment: .leading, spacing: 10) {
+                Label("まずは、散らかったフォルダから", systemImage: "sparkles")
+                    .font(.headline)
+                Text("デスクトップやスクリーンショットのフォルダから「IMG_1234」「スクリーンショット…」のようなファイルを探し、AIが付ける名前を一覧で見せます。チェックしたものだけ変更され、あとから「変更の履歴」でいつでも戻せます。")
+                    .foregroundStyle(.secondary)
+                Button(action: tidy) {
+                    Label("フォルダを整理してみる…", systemImage: "wand.and.stars")
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                }
+                .controlSize(.large)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 Label { Text("画面上部のメニューバー") } icon: { Image(state.menuBarIcon) }
                     .font(.headline)
-                Text("画面上部にあるこのアイコンから、検索、直前の変更の取り消し、監視の一時停止、設定ができます。")
+                Text("画面上部にあるこのアイコンから、検索、変更の履歴、監視の一時停止、設定ができます。新しく保存された画像・書類・録音には、自動で名前が付きます。")
                     .foregroundStyle(.secondary)
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 Label("ファイルの名前を付け直す", systemImage: "pencil")
                     .font(.headline)
-                Text("画像や動画を選び、AIの候補を使うか、自分で名前を入力できます。Finderで右クリックして「Nameliaで名前を付ける…」からも開けます。")
+                Text("画像・動画・PDF・音声を選び、AIの候補を使うか、自分で名前を入力できます。Finderで右クリックして「Nameliaで名前を付ける…」からも開けます。")
                     .foregroundStyle(.secondary)
             }
 
@@ -39,7 +54,6 @@ struct GuideView: View {
                 Button("設定…", action: settings)
                 Spacer()
                 Button("ファイルを選ぶ…", action: chooseFiles)
-                    .keyboardShortcut(.defaultAction)
             }
         }
         .padding(24)

@@ -31,15 +31,29 @@ pub fn thumbnail(src: &Path, max: u32, out: &Path) -> Result<()> {
 
 /// One poster frame through QuickLook (fallback when ffmpeg / AVFoundation fail).
 pub fn poster_frame(src: &Path, max: u32, dir: &Path) -> Result<Option<std::path::PathBuf>> {
-    let st = command("/usr/bin/qlmanage")
+    let mut child = command("/usr/bin/qlmanage")
         .args(["-t", "-s"])
         .arg(max.to_string())
         .arg("-o")
         .arg(dir)
         .arg(src)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()?;
+        .spawn()?;
+    // QuickLook can hang (some Office files, no window server): never wait forever.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let st = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("qlmanage timed out");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
     if !st.success() {
         bail!("qlmanage failed");
     }

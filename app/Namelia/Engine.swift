@@ -183,6 +183,8 @@ struct NameliaSettings: Codable, Equatable {
     var nameLanguage: String
     var nameMaxChars: Int
     var datePrefix: Bool
+    var nameTemplate: String?
+    var wordSeparator: String?
     var videoFrames: Int
     var convertOnExtensionChange: Bool
     var backupKeepDays: Int

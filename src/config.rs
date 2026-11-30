@@ -119,11 +119,15 @@ pub struct Config {
     pub naming_mode: Mode,
     pub name_language: NameLang,
     pub name_max_chars: usize,
-    /// Prefix names with the capture date (YYYY-MM-DD_).
+    /// Use the capture date where the template asks for it.
     pub date_prefix: bool,
+    /// File name template: `{date}` (2026-11-29), `{ymd}` (20261129), `{name}`.
+    pub name_template: String,
+    /// Joins the words of a name: "_", "-" or " ".
+    pub word_separator: String,
     /// Frames extracted from each video for OCR + model analysis.
     pub video_frames: usize,
-    /// Detect "extension-only" renames and convert the real file format. Default OFF.
+    /// Detect "extension-only" renames and convert the real file format (originals are backed up).
     pub convert_on_extension_change: bool,
     /// Days to keep original files backed up before conversion.
     pub backup_keep_days: u32,
@@ -154,8 +158,10 @@ impl Default for Config {
             name_language: NameLang::Auto,
             name_max_chars: 60,
             date_prefix: true,
+            name_template: "{date}_{name}".into(),
+            word_separator: "_".into(),
             video_frames: 6,
-            convert_on_extension_change: false,
+            convert_on_extension_change: true,
             backup_keep_days: 30,
             store_ocr_text: true,
             search_rerank_top: 40,
@@ -187,6 +193,16 @@ impl Config {
         std::fs::write(&tmp, toml::to_string_pretty(self)?)?;
         std::fs::rename(&tmp, &p)?;
         Ok(())
+    }
+
+    /// Whether names get a date (the setting is on and the template has a date token).
+    pub fn wants_date(&self) -> bool {
+        self.date_prefix && crate::fsutil::template_has_date(&self.name_template)
+    }
+
+    /// Final file stem for a model title.
+    pub fn stem_for(&self, date: Option<&str>, title: &str) -> String {
+        crate::fsutil::compose_stem(&self.name_template, &self.word_separator, date, title, self.name_max_chars)
     }
 
     pub fn active_model(&self) -> &ModelSpec {

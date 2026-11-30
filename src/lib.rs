@@ -6,6 +6,7 @@ pub mod convert;
 pub mod core;
 pub mod daemon;
 pub mod db;
+pub mod document;
 pub mod fsutil;
 pub mod imaging;
 pub mod media;

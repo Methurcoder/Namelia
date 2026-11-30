@@ -74,11 +74,25 @@ enum Cmd {
         /// Undo the last N operations instead.
         #[arg(long)]
         last: Option<usize>,
+        /// Undo one history entry (and later changes to the same file).
+        #[arg(long)]
+        id: Option<i64>,
     },
     /// Show rename / convert history.
     History {
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List files in a folder that could be named (for a bulk dry run).
+    Scan {
+        dir: PathBuf,
+        /// Include files that already have a human-made name.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Convert a file to another format (protected: original kept in backups).
     Convert { file: PathBuf, ext: String },
@@ -273,9 +287,11 @@ fn run() -> Result<()> {
         Cmd::Opened { query, path, shown } => {
             Core::new()?.record_open(&query, &path, &shown);
         }
-        Cmd::Restore { files, last } => {
+        Cmd::Restore { files, last, id } => {
             let core = Core::new()?;
-            if let Some(n) = last {
+            if let Some(id) = id {
+                println!("{}", core.restore_entry(id)?.display());
+            } else if let Some(n) = last {
                 for (from, to) in core.undo_last(n)? {
                     println!("{} → {}", from.display(), to.display());
                 }
@@ -291,7 +307,43 @@ fn run() -> Result<()> {
                 }
             }
         }
-        Cmd::History { limit } => {
+        Cmd::History { limit, json: true } => {
+            let core = Core::new()?;
+            let db = core.db.lock().unwrap();
+            let rows = db.history(limit, true)?;
+            // Only the newest live entry of each file can be undone on its own; older ones
+            // undo everything after them too (restore --id handles that).
+            let out: Vec<_> = rows
+                .iter()
+                .map(|h| {
+                    let current = db.by_id(h.file_id).ok().flatten().map(|r| r.path).unwrap_or(h.to_path.clone());
+                    json!({
+                        "id": h.id,
+                        "action": h.action,
+                        "from": h.from_path.file_name().map(|n| n.to_string_lossy().to_string()),
+                        "to": h.to_path.file_name().map(|n| n.to_string_lossy().to_string()),
+                        "dir": h.to_path.parent(),
+                        "current": current,
+                        "exists": current.exists(),
+                        "ts": h.ts,
+                        "undone": h.undone,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string(&out)?);
+        }
+        Cmd::Scan { dir, all, json: as_json } => {
+            let core = Core::new()?;
+            let files = core.scan_folder(&dir, !all)?;
+            if as_json {
+                println!("{}", serde_json::to_string(&files)?);
+            } else {
+                for f in files {
+                    println!("{}", f.display());
+                }
+            }
+        }
+        Cmd::History { limit, json: false } => {
             let core = Core::new()?;
             for h in core.db.lock().unwrap().history(limit, true)? {
                 let ts = chrono::DateTime::from_timestamp(h.ts, 0)
@@ -383,7 +435,7 @@ fn setup() -> Result<()> {
             println!("llama-server ({}): {}", server.display(), s.lines().find(|l| l.starts_with("version")).unwrap_or("?"));
         }
         Err(_) if cfg!(windows) => println!("llama-server: NOT FOUND — expected llama\\llama-server.exe next to Namelia.exe"),
-        Err(_) => println!("llama-server: NOT FOUND — brew install llama.cpp  (>= v1.0.0)"),
+        Err(_) => println!("llama-server: NOT FOUND — reinstall Namelia (it is bundled), or install llama.cpp >= v1.0.0"),
     }
     println!(
         "ffmpeg: {}",
@@ -392,7 +444,7 @@ fn setup() -> Result<()> {
         } else if cfg!(windows) {
             "not installed — videos use frames only; install for audio analysis and conversion (winget install ffmpeg)"
         } else {
-            "missing — brew install ffmpeg (needed to convert video formats)"
+            "not installed (optional) — brew install ffmpeg to convert more video formats"
         }
     );
     println!("GPU layers: {} ({})", cfg.model.gpu_layers, if cfg.model.gpu_layers == 0 { "CPU / RAM only" } else { "GPU" });

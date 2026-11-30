@@ -125,6 +125,9 @@ struct MenuContent: View {
         Button("検索…") { Windows.shared.showSearch() }
             .keyboardShortcut("f")
         Button("ファイルの名前を付け直す…") { Windows.shared.chooseFilesToRename() }
+        Button("フォルダをまとめて整理…") { Windows.shared.tidyFolder() }
+        Divider()
+        Button("変更の履歴…") { Windows.shared.showHistory() }
         Button("直前の変更を元に戻す") { state.undoLast() }
         Toggle("一時停止", isOn: Binding(get: { state.paused }, set: { state.setPaused($0) }))
         Divider()

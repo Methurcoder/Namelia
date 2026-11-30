@@ -18,7 +18,7 @@
 			<key>NSPortName</key><string>Namelia</string>
 			<key>NSRequiredContext</key><dict/>
 			<key>NSSendFileTypes</key>
-			<array><string>public.image</string><string>public.movie</string></array>
+			<array><string>public.image</string><string>public.movie</string><string>public.audio</string><string>com.adobe.pdf</string><string>org.openxmlformats.wordprocessingml.document</string><string>org.openxmlformats.presentationml.presentation</string><string>org.openxmlformats.spreadsheetml.sheet</string></array>
 		</dict>
 		<dict>
 			<key>NSMenuItem</key>
@@ -27,7 +27,7 @@
 			<key>NSPortName</key><string>Namelia</string>
 			<key>NSRequiredContext</key><dict/>
 			<key>NSSendFileTypes</key>
-			<array><string>public.image</string><string>public.movie</string></array>
+			<array><string>public.image</string><string>public.movie</string><string>public.audio</string><string>com.adobe.pdf</string><string>org.openxmlformats.wordprocessingml.document</string><string>org.openxmlformats.presentationml.presentation</string><string>org.openxmlformats.spreadsheetml.sheet</string></array>
 		</dict>
 	</array>
 </dict>

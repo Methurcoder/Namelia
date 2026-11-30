@@ -173,6 +173,26 @@ pub fn audio_parts(src: &Path, dir: &Path, focus: f64) -> Vec<String> {
     use std::process::Stdio;
     let duration = crate::media::video_duration(src)
         .filter(|d| d.is_finite() && *d > 0.0).unwrap_or(7.0);
+    // Without FFmpeg, macOS decodes the audio track with Core Audio (afconvert) and we cut
+    // the same windows out of it.
+    #[cfg(target_os = "macos")]
+    if !crate::media::has_tool("ffmpeg") {
+        let full = dir.join("audio_full.wav");
+        let ok = crate::platform::command("/usr/bin/afconvert")
+            .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
+            .arg(src)
+            .arg(&full)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let Some(wav) = ok.then(|| std::fs::read(&full).ok()).flatten() else { return vec![] };
+        return audio_windows(duration, focus)
+            .into_iter()
+            .filter_map(|(start, len)| crate::document::cut_wav(&wav, start, len))
+            .filter(|b| audible_wav(b))
+            .map(|b| STANDARD.encode(b))
+            .collect();
+    }
     audio_windows(duration, focus).into_iter().enumerate().filter_map(|(i, (start, duration))| {
         let file = dir.join(format!("audio_{i}.wav"));
         let status = crate::platform::command("ffmpeg")
@@ -192,7 +212,7 @@ pub fn audio_parts(src: &Path, dir: &Path, focus: f64) -> Vec<String> {
 }
 
 // FFmpeg writes a 16-bit mono PCM WAV. Ignore headers and silent tracks.
-fn audible_wav(bytes: &[u8]) -> bool {
+pub fn audible_wav(bytes: &[u8]) -> bool {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return false;
     }

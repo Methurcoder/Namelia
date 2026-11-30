@@ -97,24 +97,19 @@ pub struct Proposal {
 
 impl Proposal {
     /// Candidate file names, best first (the chosen one first).
-    pub fn options(&self, max_chars: usize) -> Vec<String> {
+    pub fn options(&self, cfg: &Config) -> Vec<String> {
         let mut idx: Vec<usize> = (0..self.ctx.candidates.len()).collect();
         idx.sort_by(|&a, &b| {
             let pa = self.ctx.candidate_p.get(a).copied().unwrap_or(0.0);
             let pb = self.ctx.candidate_p.get(b).copied().unwrap_or(0.0);
             pb.total_cmp(&pa)
         });
-        let budget = max_chars.saturating_sub(if self.date.is_some() { 11 } else { 0 }).max(8);
         let mut out = vec![self.file_name()];
         for i in idx {
-            let body = sanitize(&self.ctx.candidates[i], budget);
-            if body.is_empty() {
+            if sanitize(&self.ctx.candidates[i], 200).is_empty() {
                 continue;
             }
-            let stem = match &self.date {
-                Some(d) if self.stem.starts_with(d.as_str()) => format!("{d}_{body}"),
-                _ => body,
-            };
+            let stem = cfg.stem_for(self.date.as_deref(), &self.ctx.candidates[i]);
             let name = match &self.ext {
                 Some(e) => format!("{stem}.{e}"),
                 None => stem,
@@ -135,7 +130,16 @@ impl Proposal {
 }
 
 pub fn kind_of(path: &Path) -> Kind {
+    if crate::document::is_protected(path) {
+        return Kind::Other;
+    }
+    if crate::document::is_document(path) {
+        return Kind::Document;
+    }
     let det = media::detect(path).map(|d| d.kind).unwrap_or(Kind::Other);
+    if det == Kind::Audio || (det == Kind::Other && crate::document::is_audio_ext(path)) {
+        return Kind::Audio;
+    }
     if det != Kind::Other {
         return det;
     }
@@ -666,8 +670,13 @@ fn category_from_name(path: &Path, kind: Kind) -> Option<&'static str> {
 
 /// Category label, with a video-appropriate word for "other".
 fn kind_label(id: &str, kind: Kind, ja: bool) -> String {
-    if id == "other" && kind == Kind::Video {
-        return if ja { "動画".into() } else { "video".into() };
+    if id == "other" {
+        match kind {
+            Kind::Video => return if ja { "動画".into() } else { "video".into() },
+            Kind::Document => return if ja { "書類".into() } else { "document".into() },
+            Kind::Audio => return if ja { "音声".into() } else { "audio".into() },
+            _ => {}
+        }
     }
     category_label(id, ja)
 }
@@ -692,6 +701,12 @@ fn title_only(raw: &str, ja: bool) -> Option<String> {
         .find_map(|prefix| title.strip_prefix(prefix)).unwrap_or(title)
         .trim_matches(|c: char| c.is_whitespace() || "\"'「」『』`。".contains(c));
     let title = if ja { title.trim_end_matches("です") } else { title };
+    // Honorifics from an address line ("株式会社〇〇 御中") do not belong in a filename.
+    let cleaned;
+    let title = if ja && title.contains("御中") {
+        cleaned = title.split_whitespace().filter(|w| *w != "御中").map(|w| w.trim_end_matches("御中")).collect::<Vec<_>>().join(" ");
+        cleaned.as_str()
+    } else { title };
     if !(2..=48).contains(&title.chars().count()) || title.contains(['/', '\\', '。', '！', '？', '?']) {
         return None;
     }
@@ -714,15 +729,27 @@ fn generate_name(
     ) {
         parts.push(json!({ "type": "image_url", "image_url": {"url": media::data_url_jpeg(image)?} }));
     }
-    if parts.is_empty() {
-        bail!("no image or video frame is available for the title model");
+    if parts.is_empty() && audio.is_empty() && vis.ocr.is_empty() {
+        bail!("nothing to show the title model");
     }
     let audio_count = audio.len();
     parts.extend(audio.into_iter().map(|data| json!({
         "type": "input_audio", "input_audio": {"data": data, "format": "wav"}
     })));
     let target_language = if ja { "Japanese" } else { "English" };
-    let brief = if kind == Kind::Video {
+    let brief = if kind == Kind::Document {
+        if ja {
+            "この書類の短い日本語ファイル名を一行で。書類の種類に、相手先の会社名・主題・期間のうちわかるものを添えます。例：『請求書 山田商店 2026年10月分』『第3回 定例会議 議事録』『業務委託契約書 青葉システム』。"
+        } else {
+            "Give one short English filename title for this document: its type plus the other party, subject or period when known. Examples: 'Invoice Yamada Store Oct 2026', 'Weekly meeting minutes 3', 'Service agreement Aoba Systems'."
+        }
+    } else if kind == Kind::Audio {
+        if ja {
+            "この録音の短い日本語タイトルを20文字以内の名詞句で一行だけ。話の主題を中心にします。例：『新サービスの打ち合わせメモ』『統計学 第5回 講義』『引っ越しの段取りメモ』。聞き取れない内容は推測しないでください。"
+        } else {
+            "Give one short English title (a noun phrase, under 6 words) for this recording, centred on its subject. Examples: 'New service planning memo', 'Statistics lecture 5', 'Moving day checklist'. Do not guess what you cannot hear."
+        }
+    } else if kind == Kind::Video {
         if ja {
             "動画の短い日本語タイトルを一行で。製品紹介なら「製品名の紹介」の形にし、宣伝文や製品の特徴の羅列は省いてください。製品名は映像の文字や音声で明確に確認できる場合だけ使ってください。"
         } else {
@@ -735,7 +762,7 @@ fn generate_name(
     } else {
         "Give one short English title for the image. Include the main subject and one distinctive visible feature. Only use exact names or locations when they are clearly shown."
     };
-    let mut evidence = ocr_join(&vis.ocr, 300);
+    let mut evidence = ocr_join(&vis.ocr, if kind == Kind::Document { 700 } else { 300 });
     if !vis.persistent.is_empty() {
         let recurring = vis.persistent.iter().take(2).map(|(text, _)| text.as_str()).collect::<Vec<_>>().join(" / ");
         evidence.push_str("\nText visible in several frames: ");
@@ -767,6 +794,9 @@ fn generate_name(
         "stop": ["\n", "\r"],
         "grammar": grammar
     }))?;
+    if std::env::var_os("NAMELIA_DEBUG").is_some() {
+        eprintln!("title model ({kind:?}): {response:?}");
+    }
     if response.trim().chars().count() >= max_title_chars {
         bail!("title reached the character limit");
     }
@@ -780,10 +810,13 @@ fn generate_name(
 
 pub fn analyze(cfg: &Config, model: &ModelManager, titles: &ModelManager, path: &Path) -> Result<Proposal> {
     let kind = kind_of(path);
-    if !matches!(kind, Kind::Image | Kind::Video) {
+    if !matches!(kind, Kind::Image | Kind::Video | Kind::Document | Kind::Audio) {
         bail!("unsupported file type: {}", path.display());
     }
     let ja = cfg.japanese();
+    if matches!(kind, Kind::Document | Kind::Audio) {
+        return analyze_document_or_audio(cfg, titles, path, kind, ja);
+    }
     let vis = visual_inner(cfg, path, kind, 768, true, true)?;
     let mut scored_lines = select_ocr(&vis.ocr, 8);
     // Video: lines that persist across frames weigh more.
@@ -819,7 +852,7 @@ pub fn analyze(cfg: &Config, model: &ModelManager, titles: &ModelManager, path: 
     });
     let hints = Hints { event, person, name_category: category_from_name(path, kind) };
     let lines: Vec<String> = scored_lines.iter().map(|x| x.0.clone()).collect();
-    let date = if cfg.date_prefix { media::capture_date(path) } else { None };
+    let date = if cfg.wants_date() { media::capture_date(path) } else { None };
     let ext = crate::fsutil::ext_of(path).map(|e| e.to_lowercase());
 
     let mut ctx = NamingCtx {
@@ -893,13 +926,8 @@ pub fn analyze(cfg: &Config, model: &ModelManager, titles: &ModelManager, path: 
         ctx.candidates = vec![first.clone()];
     }
 
-    let budget = cfg.name_max_chars.saturating_sub(if date.is_some() { 11 } else { 0 }).max(8);
-    let body = sanitize(&ctx.chosen, budget);
-    let body = if body.is_empty() { kind_label(&ctx.category, kind, ja) } else { body };
-    let stem = match &date {
-        Some(d) => format!("{d}_{body}"),
-        None => body,
-    };
+    let title = if sanitize(&ctx.chosen, 200).is_empty() { kind_label(&ctx.category, kind, ja) } else { ctx.chosen.clone() };
+    let stem = cfg.stem_for(date.as_deref(), &title);
     Ok(Proposal {
         stem,
         ext,
@@ -908,6 +936,95 @@ pub fn analyze(cfg: &Config, model: &ModelManager, titles: &ModelManager, path: 
         ocr_text: ocr_join(&vis.ocr, 4000),
         ctx,
     })
+}
+
+/// PDFs, Office files and audio: a rendered page / preview, the text, the metadata title, or
+/// short audio clips go to the title model.
+fn analyze_document_or_audio(cfg: &Config, titles: &ModelManager, path: &Path, kind: Kind, ja: bool) -> Result<Proposal> {
+    let dir = tempfile::Builder::new().prefix("namelia").tempdir()?;
+    let mut lines: Vec<OcrLine> = Vec::new();
+    let mut images = Vec::new();
+    let mut audio = Vec::new();
+    let meta_title;
+    match kind {
+        Kind::Document => {
+            let info = crate::document::document(path, dir.path())?;
+            if let Some(img) = info.image {
+                lines.extend(ocr::recognize(&img).unwrap_or_default());
+                let th = dir.path().join("page.jpg");
+                if media::thumbnail(&img, 1024, &th).is_ok() {
+                    images.push(th);
+                }
+            }
+            lines.extend(info.lines.iter().map(|l| OcrLine { text: l.clone(), conf: 0.9, height: 0.02, top: 0.5, center_x: 0.5 }));
+            meta_title = info.title;
+        }
+        _ => {
+            let omni = cfg.naming_mode == crate::config::Mode::Advanced;
+            let info = crate::document::audio(path, dir.path(), omni);
+            meta_title = info.title.map(|t| match info.artist { Some(a) if !t.contains(&a) => format!("{a} {t}"), _ => t });
+            audio = info.clips;
+        }
+    }
+    let vis = Visual {
+        _dir: dir, images, ocr: lines, video_intro: None, closing_image: None, focus: 0.5, persistent: vec![], blank: false,
+    };
+    let date = if cfg.wants_date() { media::capture_date(path) } else { None };
+    let ext = crate::fsutil::ext_of(path).map(|e| e.to_lowercase());
+    let mut ctx = NamingCtx {
+        version: 1,
+        japanese: ja,
+        kind: kind.as_str().into(),
+        ocr: select_ocr(&vis.ocr, 8).into_iter().map(|x| x.0).collect(),
+        title_model: Some(title_model_id(cfg)),
+        category: kind.as_str().into(),
+        ..Default::default()
+    };
+    if kind == Kind::Audio && meta_title.is_some() {
+        // Music and tagged recordings: the tags are the name.
+        let t = meta_title.clone().unwrap();
+        ctx.chosen = t.clone();
+        ctx.candidates = vec![t];
+    } else if vis.images.is_empty() && audio.is_empty() && vis.ocr.is_empty() {
+        // Nothing readable or audible: keep a type label and never rename automatically.
+        ctx.blank = true;
+        ctx.chosen = kind_label("other", kind, ja);
+        ctx.candidates = vec![ctx.chosen.clone()];
+    } else {
+        match generate_name(cfg, titles, path, kind, &vis, ja, audio) {
+            Ok((title, audio_parts)) => {
+                ctx.chosen = title.clone();
+                ctx.candidates = vec![title.clone()];
+                if let Some(m) = meta_title.filter(|m| norm_key(m) != norm_key(&title)) {
+                    ctx.candidates.push(m);
+                }
+                let spec = cfg.title_model();
+                ctx.model = spec.gguf.as_ref().map_or_else(|| spec.hf.clone(), |p| p.display().to_string());
+                ctx.model_used = true;
+                ctx.generated_title = true;
+                ctx.audio_parts = audio_parts;
+            }
+            Err(error) => {
+                ctx.title_error = Some(format!("{error:#}"));
+                let fallback = meta_title.or_else(|| select_ocr(&vis.ocr, 1).into_iter().next().map(|x| x.0));
+                match fallback {
+                    Some(f) => {
+                        ctx.chosen = f.clone();
+                        ctx.candidates = vec![f];
+                    }
+                    None if kind == Kind::Audio => {
+                        ctx.blank = true;
+                        ctx.chosen = kind_label("other", kind, ja);
+                        ctx.candidates = vec![ctx.chosen.clone()];
+                    }
+                    None => return Err(error.context("AI title generation unavailable")),
+                }
+            }
+        }
+    }
+    let title = if sanitize(&ctx.chosen, 200).is_empty() { kind_label("other", kind, ja) } else { ctx.chosen.clone() };
+    let stem = cfg.stem_for(date.as_deref(), &title);
+    Ok(Proposal { stem, ext, kind, date, ocr_text: ocr_join(&vis.ocr, 4000), ctx })
 }
 
 /// Category ids whose images are mostly text: when we have key text, the text itself names them better.
