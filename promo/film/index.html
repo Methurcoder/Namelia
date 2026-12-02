@@ -1,0 +1,64 @@
+<!doctype html>
+<!-- Namelia promo film and first-launch guides. Open in a browser to watch
+     (?film=promo|mac|win, ?lang=en, ?t=12.5 to stop at a time);
+     render.mjs seeks frame by frame and encodes the video. -->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Namelia promo</title>
+<link rel="stylesheet" href="film.css">
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<div id="stage"></div>
+<script src="strings.js"></script>
+<script src="lib.js"></script>
+<script src="guide-strings.js"></script>
+<script src="scenes.js"></script>
+<script src="guides.js"></script>
+<script>
+(() => {
+  const XF = 0.3; // crossfade between scenes
+  const film = new URLSearchParams(location.search).get("film");
+  const list = film === "mac" ? MAC_GUIDE : film === "win" ? WIN_GUIDE : SCENES;
+  const scenes = list.map((make) => make());
+  const starts = [];
+  let total = 0;
+  for (const s of scenes) { starts.push(total); total += s.dur; }
+
+  function seek(T) {
+    scenes.forEach((s, i) => {
+      const local = T - starts[i];
+      const on = local >= -XF / 2 && local <= s.dur + XF / 2;
+      if (!on) { s.el.style.visibility = "hidden"; return; }
+      s.el.style.visibility = "visible";
+      s.el.style.zIndex = i;
+      s.el.style.opacity = i === 0 ? 1 : prog(local, -XF / 2, XF / 2, E.io);
+      s.frame(local);
+    });
+  }
+
+  const ready = document.fonts.ready.then(() => {
+    scenes.forEach((s) => s.layout && s.layout());
+    seek(0);
+  });
+  window.__total = total;
+  window.__starts = starts;
+  window.__seek = async (T) => {
+    await ready;
+    seek(T);
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  };
+
+  const params = new URLSearchParams(location.search);
+  if (params.has("render")) return;
+  ready.then(() => {
+    if (params.has("t")) return seek(parseFloat(params.get("t")));
+    const t0 = performance.now();
+    const loop = (now) => { seek(((now - t0) / 1000) % total); requestAnimationFrame(loop); };
+    requestAnimationFrame(loop);
+  });
+})();
+</script>
+</body>
+</html>
