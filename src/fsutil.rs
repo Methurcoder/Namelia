@@ -164,20 +164,25 @@ pub fn is_generic_name(stem: &str) -> bool {
     static RES: OnceLock<Vec<Regex>> = OnceLock::new();
     let res = RES.get_or_init(|| {
         [
-            r"(?i)^(screenshot|screen shot|screen recording|スクリーンショット|画面収録|スクリーンレコーディング|画面録画|bildschirmfoto|capture d.écran|cleanshot|snapshot)",
+            // Capture names may include a counter or timestamp, but never an arbitrary title.
+            concat!(
+                r"(?i)^(screenshot|screen shot|screen recording|スクリーンショット|画面収録|スクリーンレコーディング|画面録画|bildschirmfoto|capture d['’]écran|cleanshot|snapshot)",
+                r"(?:[ _-]?\d+|[ _-]\d{8}[_-]\d{6}|[ _-](?:from )?\d{4}-\d{2}-\d{2}",
+                r"(?:[ _](?:at |um |à )?\d{1,2}[.:-]\d{2}[.:-]\d{2}(?: ?[ap]m)?|[ _]\d{6})?)?",
+                r"(?:@[1-9]x)?(?: ?\(\d+\))?(?: のコピー| copy)?$",
+            ),
             r"(?i)^(img|dsc|dscn|dscf|dji|pxl|mvimg|vid|mov|gopr|gh\d\d|cimg|sam|wp|photo|picture|image|video|movie|clip|scan|rec|recording)[ _-]?\(?\d+\)?([ _-]\d+)*(~\d+)?$",
-            r"(?i)^(img|vid|pxl|signal|line|whatsapp image|whatsapp video|telegram|photo)[ _-]?\d{4}[-_]?\d{2}[-_]?\d{2}.*$",
+            r"(?i)^(img|vid|pxl|signal|line|whatsapp image|whatsapp video|telegram|photo)[ _-]?\d{4}[-_]?\d{2}[-_]?\d{2}(?:[ _-]?(?:wa\d{4}|\d{6,9}|\d{2}[.:-]\d{2}[.:-]\d{2})(?:[._-]\d{1,3})?)?(?:[._-](?:mp|night|portrait))?(?:~\d+)?(?: ?\(\d+\))?(?: のコピー| copy)?$",
             r"(?i)^(image|images|photo|picture|video|movie|untitled|unnamed|download|downloads|file|clip|名称未設定|無題|画像|写真|動画|ダウンロード|新規)( ?\(\d+\)|[ _-]?\d+)?( のコピー| copy)?$",
-            r"^\d{8}[_-]?\d{4,6}.*$",
-            r"^\d{4}-\d{2}-\d{2}[ _]\d{2}[.:-]\d{2}[.:-]\d{2}.*$",
+            r"^\d{8}[_-]?\d{4,6}(?: ?\(\d+\))?$",
+            r"^\d{4}-\d{2}-\d{2}[ _]\d{2}[.:-]\d{2}[.:-]\d{2}(?: ?\(\d+\))?$",
             r"^\d{4,}$",
-            r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-            r"(?i)^[0-9a-f]{16,}$",
+            r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}( ?\(\d+\))?$",
+            r"(?i)^[0-9a-f]{16,}( ?\(\d+\))?$",
             // recordings
             r"(?i)^(新規録音|録音|ボイスメモ|音声メモ|new recording|voice memo|voice|audio|recording|memo|rec|track|ptt)( ?\(\d+\)|[ _-]?\d+)*( のコピー| copy)?$",
             // documents
             r"(?i)^(document|doc|文書|ドキュメント|presentation|プレゼンテーション|book|spreadsheet|ブック|scan|スキャン|scanned|untitled document|untitled presentation|untitled spreadsheet|無題のドキュメント|無題のプレゼンテーション|無題のスプレッドシート|新しい microsoft word 文書|microsoft word 文書|attachment|添付ファイル)( ?\(\d+\)|[ _-]?\d+)*( のコピー| copy)?$",
-            r"^[A-Za-z0-9_-]{20,}$",
         ]
         .iter()
         .map(|r| Regex::new(r).unwrap())
@@ -187,20 +192,7 @@ pub fn is_generic_name(stem: &str) -> bool {
     if s.is_empty() {
         return true;
     }
-    // "[A-Za-z0-9_-]{20,}" must contain digits AND letters to look random.
-    for (i, re) in res.iter().enumerate() {
-        if re.is_match(&s) {
-            if i == res.len() - 1 {
-                let digits = s.chars().filter(|c| c.is_ascii_digit()).count();
-                let letters = s.chars().filter(|c| c.is_ascii_alphabetic()).count();
-                if digits < 3 || letters < 3 || s.contains("__") {
-                    continue;
-                }
-            }
-            return true;
-        }
-    }
-    false
+    res.iter().any(|re| re.is_match(&s))
 }
 
 pub fn notify(title: &str, body: &str) {
@@ -214,16 +206,27 @@ mod tests {
     fn generic() {
         for s in [
             "Screenshot 2026-11-29 at 10.11.12",
+            "Screenshot 2026-11-29 at 1.10.46 PM",
+            "Screenshot (3)",
+            "Screenshot_20261129-101112",
+            "Screen Recording 2026-11-29 at 10.11.12",
+            "Bildschirmfoto 2026-11-29 um 10.11.12",
+            "Capture d’écran 2026-11-29 à 10.11.12",
             "スクリーンショット 2026-11-29 10.11.12",
             "画面収録 2026-11-29 10.11.12",
             "IMG_1234",
             "IMG_20261129_101112",
             "DSC01234",
             "PXL_20261129_101112345",
+            "PXL_20261129_101112345.MP",
+            "IMG-20261129-WA0001",
+            "2026-11-29 10.11.12 (1)",
             "image (3)",
             "名称未設定",
             "20261129_101112",
             "8f14e45f-ceea-467a-9575-1b2c3d4e5f60",
+            "7e6e0da6-d17d-476f-a0b9-19b11a392b9f",
+            "8f14e45f-ceea-467a-9575-1b2c3d4e5f60 (1)",
             "新規録音 12",
             "New Recording 3",
             "Document1",
@@ -231,11 +234,27 @@ mod tests {
             "scan0001",
             "Book1",
             "a1b2c3d4e5f6a7b8c9d0",
+            "158dbb6d12f1f02a5a3924ae25ec4812(1)",
             "1234567",
         ] {
             assert!(is_generic_name(s), "{s}");
         }
-        for s in ["旅行の写真", "invoice_amazon", "my holiday", "2026年度予算", "README"] {
+        for s in [
+            "旅行の写真",
+            "invoice_amazon",
+            "my holiday",
+            "2026年度予算",
+            "README",
+            "Project_Phoenix_2026",
+            "QuarterlySalesReport2026",
+            "Screenshot of onboarding",
+            "Screen Recording product demo",
+            "snapshotting-notes",
+            "Screenshot 2026-11-29 at 10.11.12 release notes",
+            "IMG_20261129 Holiday",
+            "20261129_101112_BoardMinutes",
+            "2026-11-29 10.11.12 release notes",
+        ] {
             assert!(!is_generic_name(s), "{s}");
         }
     }
