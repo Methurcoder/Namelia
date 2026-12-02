@@ -75,9 +75,14 @@ main { max-width: 1160px; margin: 0 auto; padding: 0 clamp(18px, 4vw, 40px); }
 .scroll-cue { position: absolute; left: 50%; bottom: 26px; width: 22px; height: 36px; border-radius: 12px; box-shadow: inset 0 0 0 1.5px var(--text-3); transform: translateX(-50%); }
 .scroll-cue span { position: absolute; left: 50%; top: 8px; width: 3px; height: 7px; margin-left: -1.5px; border-radius: 2px; background: var(--gold); animation: cue 1.8s ease-in-out infinite; }
 @keyframes cue { 0% { opacity: 0; transform: translateY(0); } 40% { opacity: 1; } 100% { opacity: 0; transform: translateY(12px); } }
-@media (max-width: 999px) {
-  .hero { align-items: flex-end; padding-bottom: 12vh; }
-  .hero-text { background: linear-gradient(180deg, transparent, rgba(18, 6, 10, .8) 30%); padding-top: 30px; }
+/* Below 1000px the petals keep their own space: beside the text when the window is wide (landscape),
+   above it when tall (portrait). petals.js uses the same two media queries. */
+@media (max-width: 999px) and (orientation: landscape) {
+  .hero-text { max-width: min(520px, 58vw); }
+}
+@media (max-width: 999px) and (orientation: portrait) {
+  .hero { align-items: flex-end; padding-bottom: 8vh; }
+  .hero-text { padding-bottom: 0; }
 }
 
 /* ---------- story: one screen per kind of file ---------- */
@@ -94,10 +99,14 @@ main { max-width: 1160px; margin: 0 auto; padding: 0 clamp(18px, 4vw, 40px); }
 .step .rename, .step h2, .step p { opacity: 0; transform: translateY(22px); transition: opacity .9s var(--ease), transform .9s var(--ease); }
 .step.in .rename, .step.in h2, .step.in p { opacity: 1; transform: none; }
 .step.in h2 { transition-delay: .05s; } .step.in p:not(.kicker) { transition-delay: .15s; } .step.in .rename { transition-delay: .3s; }
-@media (max-width: 999px) {
-  .story .step { justify-content: flex-end; padding-bottom: 10vh; }
-  .story .step > * { position: relative; }
-  .story .step { background: linear-gradient(180deg, transparent 45%, rgba(18, 6, 10, .85) 70%); }
+@media (max-width: 999px) and (orientation: landscape) {
+  .story .step { max-width: min(470px, 58vw); }
+}
+@media (max-width: 999px) and (orientation: portrait) {
+  .story .step { justify-content: flex-end; padding-bottom: 10vh; position: relative; }
+  /* Full-width shade so petals passing under the text while scrolling stay quiet (no box edges). */
+  .story .step::before { content: ""; position: absolute; z-index: -1; top: 0; bottom: 0; left: 50%; width: 100vw; transform: translateX(-50%);
+    background: linear-gradient(180deg, transparent 50%, rgba(18, 6, 10, .72) 70%, rgba(18, 6, 10, .72) 88%, transparent); }
 }
 
 .rename .note { color: var(--text-2); font-size: 12px; }

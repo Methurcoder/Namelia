@@ -114,7 +114,7 @@
   const petals = Array.from({ length: N }, (_, i) => ({
     x: Math.random() * innerWidth, y: Math.random() * innerHeight,
     rot: Math.random() * Math.PI * 2, spin: (Math.random() - 0.5) * 0.04,
-    size: (small() ? 0.7 : 1) * (2.8 + Math.random() * 3.2), seed: Math.random() * 1000,
+    size: 2.8 + Math.random() * 3.2, seed: Math.random() * 1000,
     sx: (Math.random() - 0.5), sy: (Math.random() - 0.5), // scatter direction
     color: C.crimson, i,
   }));
@@ -145,26 +145,61 @@
     }
     if (a !== b) t = Math.min(Math.max((c - a.mid) / (b.mid - a.mid), 0), 1);
     // Hold each shape around its section's centre; morph only in the middle stretch.
-    t = Math.min(Math.max((t - 0.32) / 0.36, 0), 1);
+    const raw = t;
+    t = Math.min(Math.max((t - MORPH_FROM) / (MORPH_TO - MORPH_FROM), 0), 1);
     const last = list[list.length - 1];
     const past = last.mid < -H * 0.2; // scrolled past the story
-    return { a: a.shape, b: b.shape, t, past };
+    return { a: a.shape, b: b.shape, t, raw, elA: a.el, elB: b.el, first: list[0].el, past };
   }
+  const MORPH_FROM = 0.32, MORPH_TO = 0.68;
 
-  // Right edge of the text column, so the shape sits beside it, never on it.
-  let textRight = 0, measuredFor = -1;
+  // Never leave a shape half-made: when scrolling stops in the middle of a morph, finish the move
+  // in the direction the reader was going (one flick down = the next kind of file).
+  let lastY = scrollY, dir = 1, touching = false, idle = 0;
+  const settleSoon = () => { clearTimeout(idle); idle = setTimeout(settle, 160); };
+  function settle() {
+    if (touching) return;
+    const f = frameTarget();
+    if (f.past || f.elA === f.elB || f.raw <= MORPH_FROM || f.raw >= MORPH_TO) return;
+    const el = dir > 0 ? f.elB : f.elA;
+    const r = el.getBoundingClientRect();
+    const top = el === f.first ? 0 : scrollY + r.top + r.height / 2 - H / 2;
+    scrollTo({ top, behavior: reduce ? "auto" : "smooth" });
+  }
+  addEventListener("scroll", () => {
+    const y = scrollY;
+    if (y !== lastY) dir = y > lastY ? 1 : -1;
+    lastY = y;
+    clearTimeout(idle); // still moving (momentum included)
+    if (!("onscrollend" in window)) settleSoon();
+  }, { passive: true });
+  addEventListener("scrollend", settle);
+  addEventListener("touchstart", () => { touching = true; clearTimeout(idle); }, { passive: true });
+  // A finger lifted without a flick ends no scroll, so check once; a flick keeps scrolling and cancels this.
+  addEventListener("touchend", () => { touching = false; settleSoon(); }, { passive: true });
+
+  // The shape never sits on the text: beside the text column on wide (landscape) screens, and in the
+  // band between the nav and the hero text on tall (portrait) ones. Matches the media queries in style.css.
+  const portrait = matchMedia("(max-width: 999px) and (orientation: portrait)");
+  const heroText = document.querySelector(".hero-text");
+  let textRight = 0, bandTop = 0, bandBottom = 0, measuredFor = "";
+  if ("ResizeObserver" in window && heroText) new ResizeObserver(() => { measuredFor = ""; }).observe(heroText);
   const place = () => {
-    if (measuredFor !== W) {
-      measuredFor = W;
+    if (measuredFor !== W + "x" + H) {
+      measuredFor = W + "x" + H;
       textRight = Math.max(0, ...Array.from(document.querySelectorAll(".hero-text, .story .step"))
         .map((el) => el.getBoundingClientRect().right));
+      bandTop = (document.querySelector(".nav")?.offsetHeight || 56) + 8;
+      bandBottom = heroText ? heroText.getBoundingClientRect().top + scrollY - 16 : H * 0.5;
     }
-    if (small()) return { size: Math.min(W, H) * 0.56, cx: W / 2, cy: H * 0.27 };
+    if (portrait.matches) {
+      const room = Math.max(bandBottom - bandTop, H * 0.22);
+      return { size: Math.min(W * 0.74, room), cx: W / 2, cy: bandTop + room / 2 };
+    }
     const room = W - textRight - 24;
     const size = Math.min(Math.min(W, H) * 0.66, room * 0.92);
     const cx = Math.max(W * 0.7, textRight + 24 + room / 2);
-    const cy = small() ? H * 0.27 : H * 0.52;
-    return { size, cx, cy };
+    return { size, cx, cy: H * 0.52 };
   };
   const ease = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
 
@@ -183,6 +218,8 @@
     const { size, cx, cy } = place();
     const k = ease(t);
     const bulge = Math.sin(Math.PI * t); // scatter in the middle of a transition
+    // Petals scale with the shape, so a small shape still reads as a shape rather than as grain.
+    const scale = past ? (small() ? 0.7 : 1) : Math.min(Math.max(size / 480, 0.55), 1);
     ctx.clearRect(0, 0, W, H);
     const time = now / 1000;
     for (const p of petals) {
@@ -216,7 +253,7 @@
       ctx.globalAlpha = past ? 0.35 : 0.95;
       ctx.beginPath();
       // a petal: rounded tip, narrow base
-      const s = p.size;
+      const s = p.size * scale;
       ctx.moveTo(0, -s);
       ctx.bezierCurveTo(s * 0.9, -s * 0.8, s * 0.7, s * 0.7, 0, s);
       ctx.bezierCurveTo(-s * 0.7, s * 0.7, -s * 0.9, -s * 0.8, 0, -s);
@@ -226,5 +263,5 @@
     requestAnimationFrame(step);
   }
   requestAnimationFrame(step);
-  if (location.search.includes("debug")) window.__petals = { petals, SHAPES, frameTarget, place };
+  if (location.search.includes("debug")) window.__petals = { petals, SHAPES, frameTarget, place, settle };
 })();

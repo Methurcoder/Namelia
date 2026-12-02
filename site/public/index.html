@@ -125,7 +125,7 @@
       <article><h3 data-t="f2.title">フォルダごと、まとめて</h3><p data-t="f2.text">今あるファイルも、変更前後を一覧で確認してから、チェックした分だけ一括で。右クリックの「Namelia で名前を付ける…」からも。</p></article>
       <article class="wide"><h3 data-t="f6.title">拡張子を変えれば、形式も変わる</h3><p data-t="f6.text">.heic → .jpg、.png → .webp、.mov → .mp4、.wav → .m4a。名前を書き換えるだけで、中身も本当にその形式へ。変換アプリは要りません。元のファイルはバックアップされ、失敗したら元の形式に戻します。</p></article>
       <article><h3 data-t="f4.title">変更の履歴から、1 クリックで戻す</h3><p data-t="f4.text">Namelia が変えた名前と形式はすべて履歴に残り、いつでも元どおりに。ファイルを上書きすることはありません。</p></article>
-      <article><h3 data-t="f3.title">ことばで探す</h3><p data-t="f3.text">Mac は Spotlight、Windows は Ctrl + Alt + N。種類やフォルダでも絞り込めます。</p></article>
+      <article><h3 data-t="f3.title">ことばで探す</h3><p data-t="f3.text">Mac はメニューバーの Namelia アイコン、Windows は Ctrl + Alt + N から検索できます。種類やフォルダでも絞り込めます。</p></article>
       <article><h3 data-t="f7.title">名前の形式は自由に</h3><p data-t="f7.text">日付の有無や位置、区切り文字、日本語か英語か。<code>2026-11-29_請求書</code> も <code>請求書-山田商店</code> も <code>Invoice 20261129</code> も。</p></article>
       <article><h3 data-t="f5.title">書き換えてはいけないものは触らない</h3><p data-t="f5.text">JSON・JSONL・CSV・設定ファイル・コードなど、名前が変わると困るファイルは対象外です。</p></article>
     </div>
@@ -177,7 +177,7 @@
     <details class="more">
       <summary data-t="more.title">AI モデル・署名・削除について</summary>
       <ul>
-        <li data-t="more.model">最初の命名で LFM3-Omni-2B（約 1.4 GB）、最初の検索で d1-2B（約 1.3 GB）を Hugging Face から取得します。そのあとはネットにつながなくても動きます。設定で軽量なモデルも選べます。</li>
+        <li data-t="more.model">最初の命名で LFM2.5-VL-450M（約 330 MB）、最初の検索で検索用のモデル（約 130 MB）を Hugging Face から取得します。検索で候補を見比べるときは d1-2B（約 1.3 GB）も取得します。そのあとはネットにつながなくても動きます。設定で、録音も聞ける LFM3-Omni-2B（約 1.4 GB）に切り替えられます。</li>
         <li data-t="more.sign">Windows 版と Mac のプレビュー版には Microsoft・Apple の公式署名がないため、最初の起動で OS の確認画面が出ます。</li>
         <li data-t="more.remove">削除するときは、Namelia を終了してアプリを消します。Windows ではフォルダで「namelia-cli.exe uninstall」を実行すると、右クリックメニューも消えます。</li>
       </ul>
@@ -187,7 +187,7 @@
   <section class="promise">
     <h2 class="section-title" data-t="safe.title">安心して使えるように</h2>
     <div class="grid three">
-      <article><h3 data-t="safe.local">ファイルは外に送りません</h3><p data-t="safe.local.text">文字の読み取りも AI も、この PC の中だけで動きます。要約や埋め込みも保存しません。</p></article>
+      <article><h3 data-t="safe.local">ファイルは外に送りません</h3><p data-t="safe.local.text">文字の読み取りも AI も、この PC の中だけで動きます。検索用の索引（埋め込み）も、この PC の中に保存するだけで外には送りません。</p></article>
       <article><h3 data-t="safe.undo">いつでも元に戻せます</h3><p data-t="safe.undo.text">名前の変更はすべて記録され、元の名前に戻せます。形式変換の前のファイルはバックアップします。</p></article>
       <article><h3 data-t="safe.free">無料・オープンソース</h3><p data-t="safe.free.text">ソースコードはすべて GitHub で公開しています（MIT ライセンス）。</p></article>
     </div>
