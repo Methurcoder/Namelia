@@ -26,8 +26,8 @@ final class ServiceProvider: NSObject {
                     failed.append("\(u.lastPathComponent): \(error.localizedDescription)")
                 }
             }
-            if !done.isEmpty { Notifier.post("元の名前に戻しました", done.joined(separator: "\n")) }
-            if !failed.isEmpty { Notifier.post("戻せませんでした", failed.joined(separator: "\n")) }
+            if !done.isEmpty { Notifier.post(String(localized: "元の名前に戻しました"), done.joined(separator: "\n")) }
+            if !failed.isEmpty { Notifier.post(String(localized: "戻せませんでした"), failed.joined(separator: "\n")) }
         }
     }
 }

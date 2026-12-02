@@ -3,7 +3,7 @@
 [English](README.en.md) | 日本語
 
 macOS / Windows で常駐する、**完全ローカル** な画像・動画・書類・音声の自動命名＆自然文検索アプリです。
-エンジンは Rust です。画面は macOS では Swift（メニューバー・設定・検索・Finder 連携・Spotlight）、Windows では Rust の egui（タスクトレイ・設定・検索・エクスプローラー連携）で書かれています。
+エンジンは Rust です。画面は macOS では Swift（メニューバー・設定・検索・Finder 連携）、Windows では Rust の egui（タスクトレイ・設定・検索・エクスプローラー連携）で書かれています。
 命名には LiquidAI の生成モデル **LFM3-Omni-2B**（既定）または **LFM2.5-VL-450M**（軽量）を使い、写真や動画のフレームから短い名前を作ります。Omniで動画を解析するときは音声も使います。PDF・Word・PowerPoint・Excel・音声ファイルにも名前を付けられます。検索には **d1-2B**（既定）または **d1-omni-600M**（軽量）を使います。
 
 ## macOS（Apple Silicon・macOS 15以降）
@@ -23,7 +23,7 @@ Windows 10/11（x64）で `Namelia-Windows-x64.zip` を展開し、`Namelia.exe`
 - llama.cpp の CPU ビルドを同梱しています。GPU は使わず **RAM だけ** で動きます（d1-2B 使用中は約 2 GB）。4 GB VRAM の機械でもそのまま使えます。GPU を使う場合は、設定の「モデル」で対応する CUDA / Vulkan 版の `llama-server.exe` の絶対パスを指定し、GPU を有効にします。
 - OCR は Windows.Media.Ocr、動画のフレームは Windows の Media Foundation を使います。FFmpeg を入れると、Omniによる動画の音声解析と動画の形式変換も使えます。
 - 初回起動時に、エクスプローラーの右クリック（「Nameliaで名前を付ける…」「Nameliaで元の名前に戻す」）と `namelia://` を登録します（HKCU のみで、管理者権限は不要です）。
-- Ctrl + Alt + N で検索画面を開きます（Spotlight の代わり）。
+- Ctrl + Alt + N で検索画面を開きます。
 - 監視フォルダの既定値は、デスクトップ、ダウンロード、ピクチャ\Screenshots、ビデオ\Screen Recordings です。
 - `namelia-cli.exe` はコマンドライン版です。NTFS は大文字小文字を区別しないため、`Namelia.exe` と名前を分けています。
 
@@ -37,7 +37,9 @@ scripts/package-windows.sh                      # dist/Namelia-Windows-x64.zip
 scripts/package-macos.sh --preview              # dist/Namelia-macOS-Preview.zip
 ```
 
-タグ `v*` を push すると、`.github/workflows/release.yml` が Windows（MSVC）と macOS でテストとビルドを行い、Windows版とMacプレビュー版のZIPを下書きリリースに添付します。一般向けのMac版は下記の手順で作成します。
+公式の Windows ZIP と macOS プレビュー版は「設定 → アップデート」で新しいバージョンを確認できます。「アップデートして再起動」を選ぶと、同梱ファイルのうち内容が同じものは再利用されます。差分が適用できない場合は検証済みの完全版を取得します。Windows 版は ZIP 内の `Namelia-Windows-x64` フォルダをそのまま使ってください。パッケージ管理ツールから入れた版は、その配布元から更新してください。
+
+リリース用のタグに対して Actions の `release` を手動実行すると、Windows 版と Mac プレビュー版の ZIP、および `Namelia-update.json` が下書きリリースに添付されます。直前の公開版 ZIP が取得でき、転送量が減る場合は差分 ZIP も添付されます。手元で作成した ZIP を公開する場合も、`python3 scripts/package-update.py --help` の手順で同じ更新アセットを生成し、ZIP と一緒に添付してください。タグ、`Cargo.toml`、Xcode の `MARKETING_VERSION` は同じバージョンにそろえます。
 
 開発中は環境変数 `NAMELIA_HOME` で設定と DB を別のフォルダに分けてください。分けないと、実際に使っている設定のまま監視が始まります。
 
@@ -73,8 +75,7 @@ scripts/package-macos.sh --release
 | 変更の履歴 | Namelia が変えた名前・形式の一覧。1 クリックで元に戻す、Finder で表示 |
 | 設定ウィンドウ | 監視フォルダ、自動命名、名前の言語・形式（`{date}_{name}` などのテンプレートと区切り文字）、命名モデル・検索モデル、形式変換（既定オン・元ファイルはバックアップ）、検索、学習データ、ログイン時に起動 |
 | Finder で右クリック | 「Nameliaで名前を付ける…」（AI の候補から選ぶか自分で入力）、「Nameliaで元の名前に戻す」 |
-| Spotlight | 「Nameliaで検索」アクションを選び、検索内容を入力 |
-| ショートカット.app / Siri | 「Nameliaで検索」「Nameliaで名前を付ける」 |
+| ショートカット.app | 「Nameliaで名前を付ける」 |
 | URL | `namelia://search?q=海の写真`、`namelia://rename?path=/path/to/file`、`namelia://settings`（Raycast・Alfred のキーワード登録に使えます） |
 
 検索画面では、フォルダ（サブフォルダを含む）と種類（画像・動画・書類・音声）で絞り込めます。結果は関連度順と名前順（昇順・降順）を切り替えられます。
@@ -104,11 +105,9 @@ Finder の右クリックに出ない場合は、システム設定 → キー�
 1. **画像・動画・書類・音声**：写真は画像そのもの、動画は代表フレームと終盤のフレームを命名に使います。OCRの文字や、Omniで取得できた音声は補足として渡します。PDF は 1 ページ目の画像と文字、Word・PowerPoint・Excel は本文、音声は埋め込みのタイトルか（なければ）録音の内容を使います。JSON・JSONL・CSV・設定ファイル・コードなど、名前が変わると困るファイルは対象外です。
 2. **命名**：命名モデルが短いタイトルを生成します。特定できた会話画面や製品のタイトルカードには専用ルールも使います。
 3. **手動確認**：生成できなかった場合は、d1の判定やOCRに基づく参考候補を表示します。そのファイルの自動命名は保留します。
-4. **検索**：検索のたびに推論します。要約・埋め込みは一切保存しません。
-   1. ファイル名と OCR 文字列で語彙的に絞り込みます（日本語は bi-gram）。
-   2. 全候補を対象に choice を正順と逆順で 1 回ずつ実行し、順序による偏りを打ち消します。
-   3. ファイルごとに yes/no を判定します。
-   4. 2 と 3 を合わせて最終スコアにします。
+4. **検索**：ファイル名・保存済みOCRの文字一致と、multilingual-e5-smallによる意味の近さを組み合わせます。候補が曖昧な場合だけ、上位最大5件をd1で確認します。
+   - 意味検索を使うと、ファイル名、生成済みの命名候補、保存を有効にした場合はOCRから作った埋め込みをローカルのSQLiteに保存します。モデル（約130 MB）は初回の意味検索時に取得します。最初の検索は索引づくりに時間がかかり、常駐中は残りのファイルもバックグラウンドで索引に追加します。索引の作成中は、まだ結果に出ないファイルがあります。
+   - 「検索と学習」で意味検索をオフにすると、従来のd1中心の検索を使います。既存の索引はローカルに残ります。
 5. **重複回避**：
    - 名前の衝突時は `_2` などを付けます。上書きは `renamex_np(RENAME_EXCL)` により起こりません。
    - 中身が同一（blake3 ハッシュ一致）のファイルには、以前の判定を再利用します（推論 0 秒）。

@@ -7,7 +7,8 @@ Namelia for Windows
 1. このフォルダを好きな場所（例: ドキュメント\Namelia）に置き、Namelia.exe を開きます。
 2. Microsoft Visual C++ ランタイム（x64）が見つからない場合、ダウンロードするか確認します。
    「ダウンロード」を選ぶとMicrosoftの公式ダウンロードが開きます。取得したインストーラーを実行してください。
-3. 最初の命名で LFM3-Omni-2B（約1.4 GB）、最初の検索で d1-2B（約1.3 GB）をダウンロードします。設定で軽量モデルも選べます。
+3. 最初の命名・検索で、選択したモデルをダウンロードします。
+   設定の「命名モデル」で LFM2.5-VL-450M（軽量）を選ぶと、同梱のOCR補助LoRAを日本語の画像命名で利用します。
 4. 画面右下の通知領域に Namelia のアイコンが出ます。ウィンドウを閉じても動き続けます。
 
 できること
@@ -33,3 +34,4 @@ Namelia for Windows
 - Namelia (MIT License) — LICENSE.txt
 - llama.cpp (MIT License) — llama フォルダ
 - AI モデル LiquidAI d1 (LFM Open License v1.0) は初回起動時に Hugging Face から取得されます。
+- 450M用の学習済みOCR補助LoRA — namelia-450m-ocr-role-lora.gguf、LFM-OPEN-LICENSE.txt

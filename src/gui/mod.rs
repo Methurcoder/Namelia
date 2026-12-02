@@ -2,6 +2,8 @@
 //! guide, search, rename and settings pages. The engine (watcher, model, IPC) runs in-process.
 //! A second launch (Explorer menu, namelia:// URL) forwards its request to the running app.
 mod app;
+#[cfg(windows)]
+mod update;
 
 use crate::core::Core;
 use crate::{config, daemon};
@@ -189,6 +191,7 @@ pub fn launch(launch: Launch) -> Result<()> {
     let res = app::run(core.clone(), launch.action).context("desktop UI");
     core.model.shutdown();
     core.titles.shutdown();
+    core.semantic.shutdown();
     drop(lock);
     res
 }

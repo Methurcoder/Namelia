@@ -1,0 +1,2244 @@
+{
+  "sourceLanguage": "ja",
+  "strings": {
+    "%@ に%lld件集中": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%2$lld results in %1$@"
+          }
+        }
+      }
+    },
+    "%@件を書き出しました": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exported %@ entries"
+          }
+        }
+      }
+    },
+    "%lld / %lld 件を解析": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Analysed %lld of %lld"
+          }
+        }
+      }
+    },
+    "%lld件": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld result"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld results"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld件の名前を変更": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Rename %lld File"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Rename %lld Files"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld件の名前を変更しました。履歴からいつでも元に戻せます。": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Renamed %lld file. You can undo the change from the history."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Renamed %lld files. You can undo the changes from the history."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "%lld個のファイルに名前を付ける": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Rename %lld File"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Rename %lld Files"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "- ハイフン": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "- Hyphen"
+          }
+        }
+      }
+    },
+    "AI が提案する名前から選んでファイル名を変更します。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename files using suggestions from Namelia."
+          }
+        }
+      }
+    },
+    "AI の候補から選ぶか、自分で入力できます。あとから「変更の履歴」で取り消せます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a suggestion or enter your own name. You can undo changes from the history."
+          }
+        }
+      }
+    },
+    "AIで候補を確認中… (%lld/%lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking matches… (%lld/%lld)"
+          }
+        }
+      }
+    },
+    "AIで候補を絞り込み中…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Narrowing down results…"
+          }
+        }
+      }
+    },
+    "AIモデルを準備して検索中…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing the AI model and searching…"
+          }
+        }
+      }
+    },
+    "Finder 右クリック": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finder Context Menu"
+          }
+        }
+      }
+    },
+    "Finderで表示": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show in Finder"
+          }
+        }
+      }
+    },
+    "Finderで開く": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open in Finder"
+          }
+        }
+      }
+    },
+    "LFM2.5-VL-450M（軽量・画像と動画フレーム）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LFM2.5-VL-450M (lightweight, images and video frames)"
+          }
+        }
+      }
+    },
+    "LFM3-Omni-2B（画像・動画・音声）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LFM3-Omni-2B (images, video, and audio)"
+          }
+        }
+      }
+    },
+    "Namelia 検索": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Namelia Search"
+          }
+        }
+      }
+    },
+    "Namelia 設定": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Namelia Settings"
+          }
+        }
+      }
+    },
+    "Nameliaが変えた名前や形式は、すべてここから元に戻せます。ファイルを上書きすることはありません。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Undo names and formats changed by Namelia. Existing files are kept safe."
+          }
+        }
+      }
+    },
+    "Nameliaで名前を付ける": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename with Namelia"
+          }
+        }
+      }
+    },
+    "Nameliaのバージョン": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Namelia Version"
+          }
+        }
+      }
+    },
+    "Nameliaを終了": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quit Namelia"
+          }
+        }
+      }
+    },
+    "OCRの文字列を保存して検索を速くする": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save recognised text to speed up search"
+          }
+        }
+      }
+    },
+    "_ アンダースコア": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "_ Underscore"
+          }
+        }
+      }
+    },
+    "{date} = 2026-11-29、{ymd} = 20261129、{name} = AIが付けた名前。日付は撮影日（なければ作成日）です。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{date} = 2026-11-29, {ymd} = 20261129, and {name} = the suggested name. The date comes from when the file was captured or created."
+          }
+        }
+      }
+    },
+    "~/.local/bin/namelia を作成しました": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installed at ~/.local/bin/namelia"
+          }
+        }
+      }
+    },
+    "· ファイルを開くと検索を止めます": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "· Opening a file stops the search"
+          }
+        }
+      }
+    },
+    "「%@」には「IMG_1234」「スクリーンショット…」のような機械的な名前の画像・動画・書類・音声がありません。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” has no images, videos, documents, or audio files with generic names like “IMG_1234” or “Screenshot…”."
+          }
+        }
+      }
+    },
+    "「%@」を整理 — %lld件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Organise “%@” (%lld files)"
+          }
+        }
+      }
+    },
+    "「IMG_1234」「スクリーンショット…」などのファイルを一覧で提案します。チェックした分だけ変更され、いつでも履歴から戻せます。ここにファイルやフォルダをドロップしても始められます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review suggested names for files such as “IMG_1234” or “Screenshot…”. Select the files you want to rename, and undo changes from the history. You can also drop files or folders here."
+          }
+        }
+      }
+    },
+    "「IMG_1234」「スクリーンショット…」など機械的な名前だけ変更する": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only rename files with generic names like “IMG_1234” or “Screenshot…”"
+          }
+        }
+      }
+    },
+    "「IMG_1234」「スクリーンショット…」のような機械的な名前のファイルを探して、名前の候補を一覧にします。まだ何も変更しません。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview new names for files with generic names like “IMG_1234” or “Screenshot…”."
+          }
+        }
+      }
+    },
+    "このあとの変更もまとめて元に戻します": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This also undoes any later changes to the file."
+          }
+        }
+      }
+    },
+    "このフォルダ内で検索": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search This Folder"
+          }
+        }
+      }
+    },
+    "この変更の前の名前に戻します": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restores the name from before this change."
+          }
+        }
+      }
+    },
+    "この範囲で「%@」に一致するファイルはありません": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No files in this scope match “%@”."
+          }
+        }
+      }
+    },
+    "すべての種類": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All File Types"
+          }
+        }
+      }
+    },
+    "すべて見る →": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View All →"
+          }
+        }
+      }
+    },
+    "すべて解除": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deselect All"
+          }
+        }
+      }
+    },
+    "すべて選択": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select All"
+          }
+        }
+      }
+    },
+    "まずは、散らかったフォルダから": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start with a cluttered folder"
+          }
+        }
+      }
+    },
+    "まだ変更の履歴はありません。フォルダ整理や自動命名を使うとここに表示されます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Changes appear here after you organise a folder or use automatic naming."
+          }
+        }
+      }
+    },
+    "まだ変更はありません": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No changes yet"
+          }
+        }
+      }
+    },
+    "アップデート": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updates"
+          }
+        }
+      }
+    },
+    "アップデートして再起動": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update and Restart"
+          }
+        }
+      }
+    },
+    "アップデートをダウンロードして検証しています…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Downloading and verifying the update…"
+          }
+        }
+      }
+    },
+    "アップデートを確認": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check for Updates"
+          }
+        }
+      }
+    },
+    "アップデートを確認しています…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking for updates…"
+          }
+        }
+      }
+    },
+    "エンジンでエラーが発生しました": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The Namelia engine encountered an error."
+          }
+        }
+      }
+    },
+    "エンジン起動中…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starting the Namelia engine…"
+          }
+        }
+      }
+    },
+    "カスタム: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom: %@"
+          }
+        }
+      }
+    },
+    "カスタム形式": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Custom format"
+          }
+        }
+      }
+    },
+    "キャンセル": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel"
+          }
+        }
+      }
+    },
+    "クリア": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear"
+          }
+        }
+      }
+    },
+    "クリックしてプレビュー": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Click to preview"
+          }
+        }
+      }
+    },
+    "クリックして自動監視を一時停止": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Click to pause watching folders"
+          }
+        }
+      }
+    },
+    "クリックして自動監視を再開": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Click to resume watching folders"
+          }
+        }
+      }
+    },
+    "サブフォルダも監視する": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch subfolders"
+          }
+        }
+      }
+    },
+    "システムに合わせる": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Match System Language"
+          }
+        }
+      }
+    },
+    "スクリーンショット": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Screenshot"
+          }
+        }
+      }
+    },
+    "ターミナル用コマンド（namelia）をインストール": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Install the namelia command"
+          }
+        }
+      }
+    },
+    "データはこのMac内に保存されます。意味検索ではファイル名とOCRの埋め込みを使います。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data stays on this Mac. Semantic search uses embeddings from filenames and recognised text."
+          }
+        }
+      }
+    },
+    "バックアップ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Backups"
+          }
+        }
+      }
+    },
+    "バックアップフォルダを開く": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Backups Folder"
+          }
+        }
+      }
+    },
+    "ファイル": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Files"
+          }
+        }
+      }
+    },
+    "ファイルの名前を付け直す…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename Files…"
+          }
+        }
+      }
+    },
+    "ファイルの種類": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File Type"
+          }
+        }
+      }
+    },
+    "ファイルを右クリックして「Nameliaで名前を付ける…」「Nameliaで元の名前に戻す」が使えます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Right-click a file and choose “Rename with Namelia…” or “Restore Original Name with Namelia”."
+          }
+        }
+      }
+    },
+    "ファイルを選ぶ…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose Files…"
+          }
+        }
+      }
+    },
+    "ファイル名": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filename"
+          }
+        }
+      }
+    },
+    "フォルダ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folder"
+          }
+        }
+      }
+    },
+    "フォルダをまとめて整理…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Organise a Folder…"
+          }
+        }
+      }
+    },
+    "フォルダを含めて検索": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Include Folder in Search"
+          }
+        }
+      }
+    },
+    "フォルダを整理してみる…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Organise a Folder…"
+          }
+        }
+      }
+    },
+    "フォルダを追加…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Folder…"
+          }
+        }
+      }
+    },
+    "フォルダ含む": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Include Folders"
+          }
+        }
+      }
+    },
+    "ホーム・使い方…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Home & Quick Tips…"
+          }
+        }
+      }
+    },
+    "メニューバー": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Menu Bar"
+          }
+        }
+      }
+    },
+    "メモリ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Memory"
+          }
+        }
+      }
+    },
+    "モデル": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Models"
+          }
+        }
+      }
+    },
+    "モデルに見せる画像の上限: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maximum images per request: %lld"
+          }
+        }
+      }
+    },
+    "モデル使用中": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Model loaded"
+          }
+        }
+      }
+    },
+    "ログイン時にNameliaを開く": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Namelia at login"
+          }
+        }
+      }
+    },
+    "ローカルGGUF（SFT済みモデルなど）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local GGUF model"
+          }
+        }
+      }
+    },
+    "ローカルmmproj": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local mmproj file"
+          }
+        }
+      }
+    },
+    "一時停止": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause"
+          }
+        }
+      }
+    },
+    "一時停止中": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused"
+          }
+        }
+      }
+    },
+    "一般": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "General"
+          }
+        }
+      }
+    },
+    "並び順": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sort Order"
+          }
+        }
+      }
+    },
+    "並列処理数: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parallel requests: %lld"
+          }
+        }
+      }
+    },
+    "仕上がりプレビュー": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filename Preview"
+          }
+        }
+      }
+    },
+    "会議メモ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meeting Notes"
+          }
+        }
+      }
+    },
+    "使い方のヒント": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quick Tips"
+          }
+        }
+      }
+    },
+    "使っていない時 %lld 秒でモデルを解放": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unload idle models after %lld seconds"
+          }
+        }
+      }
+    },
+    "例：Amazonの請求書、海の写真、先週の会議メモ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "e.g. Amazon invoice, ocean photos, last week’s meeting notes"
+          }
+        }
+      }
+    },
+    "例：「写真.heic」を「写真.jpg」に変えると中身もJPEGに変換します。変換前のファイルはバックアップされ、失敗した場合は元の形式と拡張子に戻します。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "For example, changing “Photo.heic” to “Photo.jpg” converts the image to JPEG. Namelia backs up the original and restores the original format and extension if conversion fails."
+          }
+        }
+      }
+    },
+    "保存しました": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved"
+          }
+        }
+      }
+    },
+    "候補を変更": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change Suggestion"
+          }
+        }
+      }
+    },
+    "候補を見る": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review Suggestions"
+          }
+        }
+      }
+    },
+    "停止": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop"
+          }
+        }
+      }
+    },
+    "元に戻しました": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Undone"
+          }
+        }
+      }
+    },
+    "元に戻す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Undo"
+          }
+        }
+      }
+    },
+    "元に戻す操作はありません": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "There’s nothing to undo."
+          }
+        }
+      }
+    },
+    "元に戻せませんでした": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t undo the last change"
+          }
+        }
+      }
+    },
+    "元の名前に戻しました": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restored the original names"
+          }
+        }
+      }
+    },
+    "元の名前に戻す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore Original Name"
+          }
+        }
+      }
+    },
+    "再読み込み": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reload"
+          }
+        }
+      }
+    },
+    "初めて使うモデルは自動でダウンロードされます。以降は完全にローカルで動作します。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Models download the first time you use them. They then run entirely on your Mac."
+          }
+        }
+      }
+    },
+    "初回はAIモデルや文字認識の準備に少し時間がかかります。続けて使うと速くなります。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The first run may take a moment while the AI model or text recognition gets ready. Subsequent requests are faster."
+          }
+        }
+      }
+    },
+    "別のフォルダに絞り込む": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limit search to another folder"
+          }
+        }
+      }
+    },
+    "利用できるアップデート": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Available Update"
+          }
+        }
+      }
+    },
+    "動画": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Video"
+          }
+        }
+      }
+    },
+    "動画のみ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Videos Only"
+          }
+        }
+      }
+    },
+    "単語の区切り": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Word separator"
+          }
+        }
+      }
+    },
+    "名前の修正や検索結果の選択を学習データとして記録する": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Record naming corrections and selected search results as training data"
+          }
+        }
+      }
+    },
+    "名前の言語": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filename language"
+          }
+        }
+      }
+    },
+    "名前を付ける": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename File"
+          }
+        }
+      }
+    },
+    "名前を付け直す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename"
+          }
+        }
+      }
+    },
+    "名前を付け直す…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename…"
+          }
+        }
+      }
+    },
+    "名前を付け直すファイルは見つかりませんでした": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No files to rename"
+          }
+        }
+      }
+    },
+    "名前を付け直すファイルを選択": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose Files to Rename"
+          }
+        }
+      }
+    },
+    "名前を変えたら通知する": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notify me when a file is renamed"
+          }
+        }
+      }
+    },
+    "名前を変更": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename"
+          }
+        }
+      }
+    },
+    "名前変更": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename"
+          }
+        }
+      }
+    },
+    "名前順（昇順）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Name (Ascending)"
+          }
+        }
+      }
+    },
+    "名前順（降順）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Name (Descending)"
+          }
+        }
+      }
+    },
+    "命名": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Naming"
+          }
+        }
+      }
+    },
+    "命名モデル": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Naming model"
+          }
+        }
+      }
+    },
+    "変換前のファイルを %lld 日間保管": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep original files for %lld days"
+          }
+        }
+      }
+    },
+    "変更…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change…"
+          }
+        }
+      }
+    },
+    "変更の履歴": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change History"
+          }
+        }
+      }
+    },
+    "変更の履歴…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change History…"
+          }
+        }
+      }
+    },
+    "変更の履歴を見る": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Change History"
+          }
+        }
+      }
+    },
+    "変更前と提案名を確認して、変えたいものだけチェックしてください。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review the current and suggested names, then select the files you want to rename."
+          }
+        }
+      }
+    },
+    "学習": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Training Data"
+          }
+        }
+      }
+    },
+    "学習データを書き出す…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export Training Data…"
+          }
+        }
+      }
+    },
+    "対象フォルダを変更…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change Search Folders…"
+          }
+        }
+      }
+    },
+    "展開済み": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expanded"
+          }
+        }
+      }
+    },
+    "履歴を絞り込み…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filter History…"
+          }
+        }
+      }
+    },
+    "弱い一致": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Weak Match"
+          }
+        }
+      }
+    },
+    "強い一致は見つかりませんでした — もしかしてこれらですか？（弱い一致）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No close matches. These results may be related."
+          }
+        }
+      }
+    },
+    "形式": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Filename format"
+          }
+        }
+      }
+    },
+    "形式変換": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Format Conversion"
+          }
+        }
+      }
+    },
+    "待機": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Idle"
+          }
+        }
+      }
+    },
+    "従来の検索でAIが比較する候補数: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Results compared by AI in classic search: %lld"
+          }
+        }
+      }
+    },
+    "復元可能のみ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only restorable changes"
+          }
+        }
+      }
+    },
+    "意味検索で照合中…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Matching by meaning…"
+          }
+        }
+      }
+    },
+    "意味検索を使う（検索用データをこのMacに保存）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use semantic search (store the index on this Mac)"
+          }
+        }
+      }
+    },
+    "戻せませんでした": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t restore the original names"
+          }
+        }
+      }
+    },
+    "折りたたみ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Collapsed"
+          }
+        }
+      }
+    },
+    "拡張子を変更したら、ファイルの形式も変換する": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Convert files when their extensions change"
+          }
+        }
+      }
+    },
+    "整理するフォルダを選択": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a Folder to Organise"
+          }
+        }
+      }
+    },
+    "文字を読み取り中… (%lld/%lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recognising text… (%lld/%lld)"
+          }
+        }
+      }
+    },
+    "新しいバージョン": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New version"
+          }
+        }
+      }
+    },
+    "新しい名前（拡張子は自動）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New name (extension added automatically)"
+          }
+        }
+      }
+    },
+    "新しい画像・動画・書類・音声に自動で名前を付ける": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically name new images, videos, documents, and audio files"
+          }
+        }
+      }
+    },
+    "日本語": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Japanese"
+          }
+        }
+      }
+    },
+    "更新内容とダウンロードを開く": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Release Notes and Downloads"
+          }
+        }
+      }
+    },
+    "書類": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Document"
+          }
+        }
+      }
+    },
+    "書類のみ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Documents Only"
+          }
+        }
+      }
+    },
+    "最初の検索・解析": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "First Search or Analysis"
+          }
+        }
+      }
+    },
+    "最大 %lld 文字": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maximum characters: %lld"
+          }
+        }
+      }
+    },
+    "最新版を使用しています。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You’re using the latest version."
+          }
+        }
+      }
+    },
+    "最近の変更": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recent Changes"
+          }
+        }
+      }
+    },
+    "条件に一致する履歴はありません": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching changes"
+          }
+        }
+      }
+    },
+    "検索": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search"
+          }
+        }
+      }
+    },
+    "検索…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search…"
+          }
+        }
+      }
+    },
+    "検索と学習": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search & Learning"
+          }
+        }
+      }
+    },
+    "検索を停止": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop Search"
+          }
+        }
+      }
+    },
+    "検索を停止しました": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search stopped"
+          }
+        }
+      }
+    },
+    "検索インデックスを作成中… (%lld/%lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Building the search index… (%lld/%lld)"
+          }
+        }
+      }
+    },
+    "検索モデル": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search model"
+          }
+        }
+      }
+    },
+    "検索中…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Searching…"
+          }
+        }
+      }
+    },
+    "検索対象:": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search in:"
+          }
+        }
+      }
+    },
+    "検索対象フォルダを変更…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change Search Folders…"
+          }
+        }
+      }
+    },
+    "検索時に画像も見て判断する（文字のない写真に有効）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Look at images during search (helpful for photos without text)"
+          }
+        }
+      }
+    },
+    "検索画面に対象フォルダを表示": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show search folders in the search window"
+          }
+        }
+      }
+    },
+    "検索結果にフォルダを含めるのを解除": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exclude folders from search results"
+          }
+        }
+      }
+    },
+    "海の写真": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ocean Photos"
+          }
+        }
+      }
+    },
+    "現在のバージョン": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current version"
+          }
+        }
+      }
+    },
+    "画像": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Image"
+          }
+        }
+      }
+    },
+    "画像のみ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Images Only"
+          }
+        }
+      }
+    },
+    "画像・動画・書類・音声に、完全ローカルで名前を付ける": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Name images, videos, documents, and audio on your Mac"
+          }
+        }
+      }
+    },
+    "画面上部のアイコンから検索・フォルダ整理・一時停止・設定をすぐに開けます。新しく保存された画像・動画・書類・音声には自動で名前が付きます。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use the menu bar icon to search, organise a folder, pause watching, or open settings. Namelia can automatically name new images, videos, documents, and audio files."
+          }
+        }
+      }
+    },
+    "登録済みすべて": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Watched Folders"
+          }
+        }
+      }
+    },
+    "登録済みすべてで探す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search All Watched Folders"
+          }
+        }
+      }
+    },
+    "登録済みフォルダなし": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No watched folders"
+          }
+        }
+      }
+    },
+    "登録済みフォルダ外のファイルは検索対象に含まれません": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search only includes files in watched folders."
+          }
+        }
+      }
+    },
+    "監視する": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watch Folder"
+          }
+        }
+      }
+    },
+    "監視・検索するフォルダ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folders to Watch and Search"
+          }
+        }
+      }
+    },
+    "監視・検索対象フォルダを変更": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change watched folders"
+          }
+        }
+      }
+    },
+    "監視中": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watching"
+          }
+        }
+      }
+    },
+    "監視中 · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watching · %@"
+          }
+        }
+      }
+    },
+    "直前の変更を元に戻す": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Undo Last Change"
+          }
+        }
+      }
+    },
+    "空白": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Space"
+          }
+        }
+      }
+    },
+    "自分で入力": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter a Custom Name"
+          }
+        }
+      }
+    },
+    "自動命名": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic Naming"
+          }
+        }
+      }
+    },
+    "自然な言葉で画像・動画・書類・音声を探せます（日本語 / English）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search your images, videos, documents, and audio in Japanese or English."
+          }
+        }
+      }
+    },
+    "解析するフレーム数: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Frames to analyse: %lld"
+          }
+        }
+      }
+    },
+    "解析中…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Analysing…"
+          }
+        }
+      }
+    },
+    "設定…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Settings…"
+          }
+        }
+      }
+    },
+    "設定を読み込めません: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t load settings: %@"
+          }
+        }
+      }
+    },
+    "設定項目": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Settings Categories"
+          }
+        }
+      }
+    },
+    "詳細": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Advanced"
+          }
+        }
+      }
+    },
+    "請求書": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invoice"
+          }
+        }
+      }
+    },
+    "起動": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Startup"
+          }
+        }
+      }
+    },
+    "起動中…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starting…"
+          }
+        }
+      }
+    },
+    "軽量 — d1-omni-600M（速い・約0.9 GB、1枚だけを探す検索は苦手）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lightweight • d1-omni-600M, about 0.9 GB. Faster, with lower accuracy when looking for a specific image."
+          }
+        }
+      }
+    },
+    "軽量モデル（Hugging Face）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lightweight model (Hugging Face)"
+          }
+        }
+      }
+    },
+    "選択中: %lld / %lld件": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld of %lld selected"
+          }
+        }
+      }
+    },
+    "閉じる": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close"
+          }
+        }
+      }
+    },
+    "開く": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open"
+          }
+        }
+      }
+    },
+    "関連度順": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relevance"
+          }
+        }
+      }
+    },
+    "音声": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio"
+          }
+        }
+      }
+    },
+    "音声のみ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Audio Only"
+          }
+        }
+      }
+    },
+    "高精度モデル（Hugging Face）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "High-accuracy model (Hugging Face)"
+          }
+        }
+      }
+    },
+    "高精度（推奨）— d1-2B（約1.8 GB）": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "High accuracy (recommended) • d1-2B, about 1.8 GB"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

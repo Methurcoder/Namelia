@@ -7,11 +7,11 @@ enum SearchMedia: String, CaseIterable {
 
     var label: String {
         switch self {
-        case .all: "すべての種類"
-        case .image: "画像のみ"
-        case .video: "動画のみ"
-        case .document: "書類のみ"
-        case .audio: "音声のみ"
+        case .all: String(localized: "すべての種類")
+        case .image: String(localized: "画像のみ")
+        case .video: String(localized: "動画のみ")
+        case .document: String(localized: "書類のみ")
+        case .audio: String(localized: "音声のみ")
         }
     }
 }
@@ -21,9 +21,9 @@ enum SearchOrder: String, CaseIterable {
 
     var label: String {
         switch self {
-        case .relevance: "関連度順"
-        case .nameAscending: "名前順（昇順）"
-        case .nameDescending: "名前順（降順）"
+        case .relevance: String(localized: "関連度順")
+        case .nameAscending: String(localized: "名前順（昇順）")
+        case .nameDescending: String(localized: "名前順（降順）")
         }
     }
 }
@@ -33,11 +33,14 @@ final class SearchModel: ObservableObject {
     @Published var query = ""
     @Published var folder: URL?
     @Published var media = SearchMedia.all
+    @Published var includeFolders = false
     @Published var order = SearchOrder.relevance
     @Published private(set) var hits: [Hit] = []
     @Published private(set) var busy = false
+    @Published private(set) var stage: String?
     @Published var message: String?
     private var requestID = UUID()
+    private var activeCancel: SearchCancellation?
     private var submittedQuery = ""
 
     var displayedHits: [Hit] {
@@ -49,38 +52,105 @@ final class SearchModel: ObservableObject {
         }
     }
 
+    func stop(keepHits: Bool = true) {
+        activeCancel?.cancel()
+        activeCancel = nil
+        requestID = UUID()
+        busy = false
+        stage = nil
+        if !keepHits {
+            hits = []
+        }
+    }
+
+    private func applyUpdate(id: UUID, update: SearchProgress) {
+        guard requestID == id else { return }
+        hits = update.hits
+        stage = Self.progressLabel(update)
+    }
+
+    private static func progressLabel(_ update: SearchProgress) -> String? {
+        // The engine also serves the Japanese CLI. Use its counters to format GUI progress
+        // in the app's language and fall back to the generic status for an unknown stage.
+        switch update.stage.components(separatedBy: " (").first {
+        case "文字を読み取り中…":
+            String(localized: "文字を読み取り中… (\(update.done)/\(update.total))")
+        case "AIで候補を絞り込み中…":
+            String(localized: "AIで候補を絞り込み中…")
+        case "AIで確認中…", "AIで候補を確認中…":
+            String(localized: "AIで候補を確認中… (\(update.done)/\(update.total))")
+        case "意味検索で照合中…":
+            String(localized: "意味検索で照合中…")
+        case "検索インデックスを作成中…":
+            String(localized: "検索インデックスを作成中… (\(update.done)/\(update.total))")
+        default:
+            nil
+        }
+    }
+
     func search() async {
+        activeCancel?.cancel()
+        activeCancel = nil
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let id = UUID()
         requestID = id
         hits = []
+        stage = nil
         message = nil
         busy = !q.isEmpty
         guard busy else { return }
 
-        var args = ["search", "--json", "-n", "30"]
-        if let folder { args += ["--folder", folder.path] }
-        if media != .all { args += ["--media", media.rawValue] }
-        args += ["--", q]
+        let cancel = SearchCancellation()
+        activeCancel = cancel
+        submittedQuery = q
+
         do {
-            let results = try await Engine.shared.json([Hit].self, args)
+            let results = try await Engine.shared.searchStream(
+                query: q,
+                limit: 30,
+                folder: folder,
+                media: media == .all ? nil : media.rawValue,
+                includeFolders: includeFolders,
+                cancel: cancel
+            ) { [weak self] update in
+                Task { @MainActor in self?.applyUpdate(id: id, update: update) }
+            }
             guard requestID == id else { return }
             hits = results
-            submittedQuery = q
-            if hits.isEmpty { message = "この範囲で「\(q)」に一致するファイルはありません" }
+            stage = nil
+            activeCancel = nil
+            AppState.shared.searchModelLoaded = true
+            AppState.shared.searchModelLoading = false
+            AppState.shared.refresh()
+            if hits.isEmpty { message = String(localized: "この範囲で「\(q)」に一致するファイルはありません") }
+        } catch is CancellationError {
+            guard requestID == id else { return }
+            stage = nil
+            activeCancel = nil
         } catch {
             guard requestID == id else { return }
+            stage = nil
+            activeCancel = nil
             message = error.localizedDescription
         }
-        busy = false
+        if requestID == id {
+            busy = false
+        }
+    }
+
+    func clear() {
+        stop(keepHits: false)
+        query = ""
+        includeFolders = false
+        message = nil
     }
 
     func opened(_ hit: Hit) {
-        var args = ["opened", "--query", submittedQuery, "--path", hit.path]
-        if order == .relevance {
-            for h in hits { args += ["--shown", h.path] }
+        if busy {
+            stop(keepHits: true)
         }
-        Task { try? await Engine.shared.run(args) }
+        let shown = order == .relevance ? hits.map(\.path) : []
+        Task { await Engine.shared.recordOpened(query: submittedQuery, path: hit.path, shown: shown) }
     }
 
     func restore(_ hit: Hit) {
@@ -97,41 +167,204 @@ final class SearchModel: ObservableObject {
 
 struct SearchView: View {
     @ObservedObject var model: SearchModel
+    @ObservedObject private var appState = AppState.shared
     @State private var selection: Hit.ID?
     @FocusState private var focused: Bool
     @State private var choosingFolder = false
 
+    private static let sampleQueries = [
+        String(localized: "請求書"),
+        String(localized: "スクリーンショット"),
+        String(localized: "会議メモ"),
+        String(localized: "海の写真"),
+    ]
+
+    private var selectedHit: Hit? {
+        guard let selection else { return model.displayedHits.first }
+        return model.displayedHits.first(where: { $0.id == selection }) ?? model.displayedHits.first
+    }
+
+    private func matchesFolder(_ dir: String, _ folder: URL?) -> Bool {
+        guard let folder else { return false }
+        return URL(fileURLWithPath: dir).standardizedFileURL.path == folder.standardizedFileURL.path
+    }
+
+    private var clusteredFolder: (url: URL, count: Int)? {
+        let hits = model.displayedHits
+        guard !model.includeFolders, hits.count >= 3, !hits.contains(where: \.isFolder) else {
+            return nil
+        }
+        let home = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.path
+        var excluded: Set<String> = [home, "/"]
+        for sub in ["Desktop", "Downloads", "Documents", "Pictures", "Movies", "Music"] {
+            excluded.insert(URL(fileURLWithPath: home).appendingPathComponent(sub).standardizedFileURL.path)
+        }
+        for dir in appState.watchDirs {
+            excluded.insert(URL(fileURLWithPath: dir).standardizedFileURL.path)
+        }
+        if let scopeDir = model.folder {
+            excluded.insert(scopeDir.standardizedFileURL.path)
+        }
+
+        var counts: [String: (url: URL, count: Int)] = [:]
+        for hit in hits {
+            var cur = hit.url.deletingLastPathComponent().standardizedFileURL
+            for _ in 0..<5 {
+                let p = cur.path
+                if p == "/" || excluded.contains(p) { break }
+                if !cur.lastPathComponent.hasPrefix(".") {
+                    counts[p, default: (cur, 0)].count += 1
+                }
+                let parent = cur.deletingLastPathComponent().standardizedFileURL
+                if parent.path == p { break }
+                cur = parent
+            }
+        }
+        let best = counts.values
+            .filter { $0.count >= 3 && Double($0.count) / Double(hits.count) >= 0.30 }
+            .max { a, b in
+                if a.count != b.count { return a.count < b.count }
+                return a.url.path.count < b.url.path.count
+            }
+        return best.map { ($0.url, $0.count) }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
+            // Search box
             HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).font(.title2)
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(NameliaTheme.accent)
+                    .font(.title2)
                 TextField("例：Amazonの請求書、海の写真、先週の会議メモ", text: $model.query)
                     .textFieldStyle(.plain)
                     .font(.title2)
                     .focused($focused)
                     .onSubmit { Task { await model.search() } }
-                if model.busy { ProgressView().controlSize(.small) }
+                if model.busy {
+                    ProgressView().controlSize(.small)
+                    Button {
+                        stopSearch()
+                    } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("検索を停止")
+                } else if !model.query.isEmpty {
+                    Button {
+                        model.clear()
+                        selection = nil
+                        focused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("クリア")
+                }
             }
             .padding(.horizontal, 16)
             .padding(.top, 30)
-            .padding(.bottom, 12)
-            HStack(spacing: 10) {
-                Menu {
-                    Button("すべてのフォルダ") { model.folder = nil }
-                    Button("フォルダを選択…") { choosingFolder = true }
-                } label: {
-                    Label(model.folder?.lastPathComponent ?? "すべてのフォルダ", systemImage: "folder")
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+            .padding(.bottom, 10)
+
+            // Scope strip: registered folders + change button
+            if appState.showSearchFolders {
+                HStack(spacing: 6) {
+                    Text("検索対象:")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ScopeChip(title: String(localized: "登録済みすべて"), active: model.folder == nil) {
+                                model.folder = nil
+                            }
+
+                            if appState.watchDirs.isEmpty {
+                                Text("登録済みフォルダなし")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                            } else {
+                                ForEach(appState.watchDirs, id: \.self) { dir in
+                                    let url = URL(fileURLWithPath: dir)
+                                    let selected = matchesFolder(dir, model.folder)
+                                    ScopeChip(
+                                        title: url.lastPathComponent.isEmpty ? dir : url.lastPathComponent,
+                                        icon: "folder",
+                                        active: selected,
+                                        helpText: dir.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+                                    ) {
+                                        model.folder = selected ? nil : url
+                                    }
+                                }
+                            }
+
+                            if let custom = model.folder, !appState.watchDirs.contains(where: { matchesFolder($0, custom) }) {
+                                ScopeChip(
+                                    title: custom.lastPathComponent,
+                                    icon: "folder",
+                                    trailingIcon: "xmark",
+                                    active: true,
+                                    helpText: custom.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+                                ) {
+                                    model.folder = nil
+                                }
+                            }
+
+                            Button {
+                                choosingFolder = true
+                            } label: {
+                                Image(systemName: "folder.badge.plus")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 4)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("別のフォルダに絞り込む")
+                        }
+                        .padding(.vertical, 1)
+                    }
+
+                    Button("変更…") { Windows.shared.showSettings() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("監視・検索対象フォルダを変更")
                 }
-                .help(model.folder?.path ?? "検索するフォルダを選択")
-                .frame(maxWidth: 190, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
+            }
+
+            // Filter & sort bar
+            HStack(spacing: 10) {
                 Picker("ファイルの種類", selection: $model.media) {
                     ForEach(SearchMedia.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
                 .labelsHidden()
                 .fixedSize()
+
+                if model.includeFolders {
+                    ScopeChip(
+                        title: String(localized: "フォルダ含む"),
+                        icon: "folder.fill",
+                        trailingIcon: "xmark",
+                        active: true,
+                        helpText: String(localized: "検索結果にフォルダを含めるのを解除")
+                    ) {
+                        model.includeFolders = false
+                    }
+                }
+
                 Spacer(minLength: 8)
+
+                if !model.hits.isEmpty {
+                    Text("\(model.hits.count)件")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
                 Picker("並び順", selection: $model.order) {
                     ForEach(SearchOrder.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
@@ -140,44 +373,211 @@ struct SearchView: View {
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 10)
+
             Divider()
+
+            // Body
             if let m = model.message {
-                Text(m).foregroundStyle(.secondary).padding()
-                Spacer()
-            } else if model.busy {
-                Spacer()
+                VStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass").font(.largeTitle).foregroundStyle(.tertiary)
+                    Text(m).foregroundStyle(.secondary)
+                    Text("登録済みフォルダ外のファイルは検索対象に含まれません")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    HStack(spacing: 8) {
+                        Button("検索対象フォルダを変更…") { Windows.shared.showSettings() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        if model.folder != nil {
+                            Button("登録済みすべてで探す") { model.folder = nil }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.busy && model.hits.isEmpty {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text(model.stage ?? ((appState.searchModelLoading || !appState.searchModelLoaded)
+                        ? String(localized: "AIモデルを準備して検索中…")
+                        : String(localized: "検索中…")))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Button("停止") { stopSearch() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if model.hits.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "photo.on.rectangle.angled").font(.largeTitle).foregroundStyle(.tertiary)
-                    Text("自然な言葉で画像・動画を探せます（日本語 / English）").foregroundStyle(.secondary)
+                VStack(spacing: 12) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 36))
+                        .foregroundStyle(.tertiary)
+                    Text("自然な言葉で画像・動画・書類・音声を探せます（日本語 / English）")
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        ForEach(Self.sampleQueries, id: \.self) { q in
+                            Button(q) {
+                                model.query = q
+                                Task { await model.search() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(model.displayedHits, selection: $selection) { hit in
-                    HitRow(hit: hit)
-                }
-                .contextMenu(forSelectionType: Hit.ID.self) { ids in
-                    if let hit = model.hits.first(where: { ids.contains($0.id) }) {
-                        Button("開く") { open(hit) }
-                        Button("Finderで表示") { reveal(hit) }
+                VStack(spacing: 0) {
+                    if model.busy {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(model.stage ?? String(localized: "検索中…"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text("· ファイルを開くと検索を止めます")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                            Spacer()
+                            Button("停止") { stopSearch() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(NameliaTheme.accent.opacity(0.08))
                         Divider()
-                        Button("名前を付け直す…") { Windows.shared.showRename([hit.url]) }
-                        Button("元の名前に戻す") { model.restore(hit) }
+                    } else if !model.displayedHits.isEmpty && model.displayedHits.allSatisfy(\.isWeak) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(NameliaTheme.gold)
+                            Text("強い一致は見つかりませんでした — もしかしてこれらですか？（弱い一致）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("対象フォルダを変更…") { Windows.shared.showSettings() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(NameliaTheme.gold.opacity(0.12))
+                        Divider()
                     }
-                } primaryAction: { ids in
-                    if let hit = model.hits.first(where: { ids.contains($0.id) }) { open(hit) }
+
+                    HStack(spacing: 0) {
+                        List(model.displayedHits, selection: $selection) { hit in
+                            HitRow(hit: hit)
+                        }
+                        .contextMenu(forSelectionType: Hit.ID.self) { ids in
+                            if let hit = model.hits.first(where: { ids.contains($0.id) }) {
+                                if hit.isFolder {
+                                    Button("Finderで開く") { open(hit) }
+                                    Button("このフォルダ内で検索") {
+                                        model.includeFolders = false
+                                        model.folder = hit.url
+                                    }
+                                } else {
+                                    Button("開く") { open(hit) }
+                                    Button("Finderで表示") { reveal(hit) }
+                                    Divider()
+                                    Button("名前を付け直す…") { Windows.shared.showRename([hit.url]) }
+                                    Button("元の名前に戻す") { model.restore(hit) }
+                                }
+                            }
+                        } primaryAction: { ids in
+                            if let hit = model.hits.first(where: { ids.contains($0.id) }) { open(hit) }
+                        }
+
+                        if let hit = selectedHit {
+                            Divider()
+                            HitInspector(
+                                hit: hit,
+                                open: { open(hit) },
+                                reveal: { reveal(hit) },
+                                rename: { Windows.shared.showRename([hit.url]) },
+                                restore: { model.restore(hit) },
+                                searchInFolder: hit.isFolder ? {
+                                    model.includeFolders = false
+                                    model.folder = hit.url
+                                } : nil
+                            )
+                            .frame(width: 245)
+                        }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if let cluster = clusteredFolder {
+                            HStack(spacing: 10) {
+                                Image(systemName: "folder.fill")
+                                    .foregroundStyle(NameliaTheme.gold)
+                                Text("\(cluster.url.lastPathComponent) に\(cluster.count)件集中")
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                                Button("フォルダを含めて検索") {
+                                    model.includeFolders = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(NameliaTheme.accent)
+                                .controlSize(.small)
+                                Button("開く") {
+                                    NSWorkspace.shared.open(cluster.url)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 1))
+                            .shadow(color: .black.opacity(0.20), radius: 10, y: 4)
+                            .padding(.bottom, 14)
+                        }
+                    }
                 }
             }
         }
-        .frame(minWidth: 520, minHeight: 360)
-        .onAppear { focused = true }
+        .frame(minWidth: 640, minHeight: 420)
+        .onAppear {
+            focused = true
+            appState.refresh()
+        }
+        .onChange(of: model.hits) { _, newHits in
+            if let sel = selection, newHits.contains(where: { $0.id == sel }) {
+                return
+            }
+            selection = newHits.first?.id
+        }
+        .onChange(of: appState.showSearchFolders) { _, show in
+            if !show && model.folder != nil {
+                model.folder = nil
+            }
+        }
         .onChange(of: model.folder) { _, _ in Task { await model.search() } }
         .onChange(of: model.media) { _, _ in Task { await model.search() } }
+        .onChange(of: model.includeFolders) { _, _ in Task { await model.search() } }
+        .onKeyPress(.escape) {
+            if !model.query.isEmpty {
+                model.clear()
+                selection = nil
+                focused = true
+                return .handled
+            }
+            return .ignored
+        }
         .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
             switch result {
             case .success(let url): model.folder = url
             case .failure(let error): model.message = error.localizedDescription
             }
+        }
+    }
+
+    private func stopSearch() {
+        let hadHits = !model.hits.isEmpty
+        model.stop(keepHits: true)
+        if !hadHits {
+            model.message = String(localized: "検索を停止しました")
         }
     }
 
@@ -194,18 +594,169 @@ struct SearchView: View {
 
 struct HitRow: View {
     let hit: Hit
+
     var body: some View {
         HStack(spacing: 12) {
-            Thumbnail(url: hit.url, size: 44)
+            Thumbnail(url: hit.url, size: 44, kind: hit.kind)
             VStack(alignment: .leading, spacing: 2) {
                 Text(hit.url.lastPathComponent).lineLimit(1).truncationMode(.middle)
                 Text(hit.url.deletingLastPathComponent().path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
             }
             Spacer()
+            if hit.isWeak {
+                WeakMatchBadge()
+            }
             Text("\(Int((hit.score * 100).rounded()))%")
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
         .padding(.vertical, 3)
+    }
+}
+
+private struct WeakMatchBadge: View {
+    var body: some View {
+        Text("弱い一致")
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(NameliaTheme.gold.opacity(0.16)))
+            .foregroundStyle(NameliaTheme.gold)
+    }
+}
+
+private struct ScopeChip: View {
+    let title: String
+    var icon: String? = nil
+    var trailingIcon: String? = nil
+    let active: Bool
+    var helpText: String? = nil
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon).font(.caption2)
+                }
+                Text(title).lineLimit(1)
+                if let trailingIcon {
+                    Image(systemName: trailingIcon).font(.caption2)
+                }
+            }
+            .font(.caption.weight(active ? .semibold : .regular))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(active ? NameliaTheme.accent : Color.primary.opacity(0.08)))
+            .foregroundStyle(active ? Color.white : Color.primary)
+        }
+        .buttonStyle(.plain)
+        .help(helpText ?? title)
+    }
+}
+
+private struct HitInspector: View {
+    let hit: Hit
+    let open: () -> Void
+    let reveal: () -> Void
+    let rename: () -> Void
+    let restore: () -> Void
+    var searchInFolder: (() -> Void)? = nil
+
+    private var kindLabel: String {
+        switch hit.kind {
+        case "folder": String(localized: "フォルダ")
+        case "image": String(localized: "画像")
+        case "video": String(localized: "動画")
+        case "document": String(localized: "書類")
+        case "audio": String(localized: "音声")
+        default: String(localized: "ファイル")
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Spacer()
+                    Thumbnail(url: hit.url, size: 150, cornerRadius: 10, kind: hit.kind)
+                    Spacer()
+                }
+                .padding(.top, 4)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(hit.url.lastPathComponent)
+                        .font(.headline)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(hit.url.deletingLastPathComponent().path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+
+                HStack(spacing: 6) {
+                    Text(kindLabel)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(Capsule().fill(NameliaTheme.accent.opacity(0.15)))
+                        .foregroundStyle(NameliaTheme.accent)
+                    if hit.isWeak {
+                        WeakMatchBadge()
+                    }
+                    if let d = hit.date {
+                        Text(d)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("\(Int((hit.score * 100).rounded()))%")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+
+                ProgressView(value: min(max(hit.score, 0), 1))
+                    .tint(hit.isWeak ? NameliaTheme.gold : NameliaTheme.accent)
+
+                Divider()
+
+                VStack(spacing: 8) {
+                    if let searchInFolder, hit.isFolder {
+                        Button(action: open) {
+                            Label("Finderで開く", systemImage: "folder")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(NameliaTheme.accent)
+
+                        Button(action: searchInFolder) {
+                            Label("このフォルダ内で検索", systemImage: "magnifyingglass")
+                                .frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        Button(action: open) {
+                            Label("開く", systemImage: "arrow.up.forward.square")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(NameliaTheme.accent)
+
+                        Button(action: reveal) {
+                            Label("Finderで表示", systemImage: "folder")
+                                .frame(maxWidth: .infinity)
+                        }
+
+                        HStack(spacing: 8) {
+                            Button("名前を付け直す", action: rename)
+                                .frame(maxWidth: .infinity)
+                            Button("元に戻す", action: restore)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+        }
+        .background(Color.primary.opacity(0.025))
     }
 }

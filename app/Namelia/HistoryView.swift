@@ -19,6 +19,19 @@ final class HistoryModel: ObservableObject {
     @Published var loading = true
     @Published var error: String?
     @Published var working: Int64?
+    @Published var filterText = ""
+    @Published var onlyRestorable = false
+
+    var filteredEntries: [HistoryEntry] {
+        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return entries.filter { e in
+            if onlyRestorable && (e.undone || !e.exists) { return false }
+            if q.isEmpty { return true }
+            return (e.from ?? "").lowercased().contains(q)
+                || (e.to ?? "").lowercased().contains(q)
+                || (e.dir ?? "").lowercased().contains(q)
+        }
+    }
 
     func load() async {
         do {
@@ -55,29 +68,49 @@ struct HistoryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("変更の履歴").font(.title3.bold())
-                    Text("Nameliaが変えた名前や形式は、すべてここから元に戻せます。ファイルを上書きすることはありません。")
-                        .font(.caption).foregroundStyle(.secondary)
+            VStack(spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("変更の履歴").font(.title3.bold())
+                        Text("Nameliaが変えた名前や形式は、すべてここから元に戻せます。ファイルを上書きすることはありません。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button { Task { await model.load() } } label: { Image(systemName: "arrow.clockwise") }
+                        .help("再読み込み")
                 }
-                Spacer()
-                Button { Task { await model.load() } } label: { Image(systemName: "arrow.clockwise") }
-                    .help("再読み込み")
+                HStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary).font(.caption)
+                        TextField("履歴を絞り込み…", text: $model.filterText)
+                            .textFieldStyle(.plain)
+                        if !model.filterText.isEmpty {
+                            Button { model.filterText = "" } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary).font(.caption)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.06)))
+                    Toggle("復元可能のみ", isOn: $model.onlyRestorable)
+                        .toggleStyle(.checkbox)
+                }
             }
             .padding(16)
             Divider()
             if model.loading {
                 Spacer(); ProgressView(); Spacer()
-            } else if model.entries.isEmpty {
+            } else if model.filteredEntries.isEmpty {
                 Spacer()
                 VStack(spacing: 8) {
                     Image(systemName: "clock.arrow.circlepath").font(.largeTitle).foregroundStyle(.secondary)
-                    Text("まだ変更はありません").foregroundStyle(.secondary)
+                    Text(model.entries.isEmpty ? String(localized: "まだ変更はありません") : String(localized: "条件に一致する履歴はありません"))
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
             } else {
-                List(model.entries) { e in
+                List(model.filteredEntries) { e in
                     HistoryRow(entry: e, model: model)
                 }
                 .listStyle(.inset)
@@ -87,7 +120,7 @@ struct HistoryView: View {
                 Text(e).font(.caption).foregroundStyle(.red).padding(8)
             }
         }
-        .frame(minWidth: 560, minHeight: 360)
+        .frame(minWidth: 560, minHeight: 380)
         .task { await model.load() }
     }
 }
@@ -99,7 +132,7 @@ private struct HistoryRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             Image(systemName: entry.action == "convert" ? "arrow.triangle.2.circlepath" : "pencil")
-                .foregroundStyle(entry.undone ? Color.secondary : Color.accentColor)
+                .foregroundStyle(entry.undone ? Color.secondary : NameliaTheme.accent)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -110,7 +143,13 @@ private struct HistoryRow: View {
                         .strikethrough(entry.undone)
                         .lineLimit(1).truncationMode(.middle)
                 }
-                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                HStack(spacing: 6) {
+                    Text(entry.action == "convert" ? String(localized: "形式変換") : String(localized: "名前変更"))
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
             }
             Spacer(minLength: 8)
             if entry.undone {
@@ -120,14 +159,16 @@ private struct HistoryRow: View {
             } else {
                 if entry.exists {
                     Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: entry.current)]) } label: {
-                        Image(systemName: "magnifyingglass")
+                        Image(systemName: "folder")
                     }
                     .buttonStyle(.borderless)
                     .help("Finderで表示")
                 }
                 Button("元に戻す") { Task { await model.restore(entry) } }
                     .disabled(!entry.exists || model.working != nil)
-                    .help(model.laterChanges(after: entry) > 0 ? "このあとの変更もまとめて元に戻します" : "この変更の前の名前に戻します")
+                    .help(model.laterChanges(after: entry) > 0
+                        ? String(localized: "このあとの変更もまとめて元に戻します")
+                        : String(localized: "この変更の前の名前に戻します"))
             }
         }
         .padding(.vertical, 4)
@@ -139,8 +180,7 @@ private struct HistoryRow: View {
         let f = RelativeDateTimeFormatter()
         f.locale = Locale(identifier: "ja_JP")
         let when = f.localizedString(for: date, relativeTo: Date())
-        let kind = entry.action == "convert" ? "形式を変換" : "名前を変更"
         let dir = (entry.dir ?? "").replacingOccurrences(of: NSHomeDirectory(), with: "~")
-        return "\(when) · \(kind) · \(dir)"
+        return "\(when) · \(dir)"
     }
 }

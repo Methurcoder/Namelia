@@ -7,7 +7,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- questions
@@ -94,8 +94,38 @@ pub struct ModelManager {
     server: Mutex<Option<Server>>,
     last_used: Mutex<Instant>,
     agent: ureq::Agent,
-    generates_titles: bool,
+    purpose: Purpose,
     active: AtomicUsize,
+    loaded: AtomicBool,
+    loading: AtomicBool,
+}
+
+struct ResetLoading<'a>(&'a AtomicBool);
+
+impl Drop for ResetLoading<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Decisions,
+    Titles,
+    Embeddings,
+}
+
+// Pin the tokenizer and weights so cached vectors stay comparable across installs.
+pub const SEARCH_EMBEDDING_URL: &str = "https://huggingface.co/janusz-bit/multilingual-e5-small-gguf/resolve/57c0a8f1481a66ca991375e4f87311c9e4bd0cc5/multilingual-e5-small-q8_0.gguf";
+
+impl Purpose {
+    fn server_name(self) -> &'static str {
+        match self {
+            Self::Decisions => "llama-server",
+            Self::Titles => "title-server",
+            Self::Embeddings => "embedding-server",
+        }
+    }
 }
 
 impl Default for ModelManager {
@@ -154,17 +184,23 @@ fn log_tail(log: &Path) -> String {
 
 impl ModelManager {
     pub fn new() -> Self {
-        Self::with_titles(false)
+        Self::with_purpose(Purpose::Decisions)
     }
 
     pub fn for_titles() -> Self {
-        Self::with_titles(true)
+        Self::with_purpose(Purpose::Titles)
     }
 
-    fn with_titles(generates_titles: bool) -> Self {
+    pub fn for_embeddings() -> Self {
+        Self::with_purpose(Purpose::Embeddings)
+    }
+
+    fn with_purpose(purpose: Purpose) -> Self {
         Self {
-            generates_titles,
+            purpose,
             active: AtomicUsize::new(0),
+            loaded: AtomicBool::new(false),
+            loading: AtomicBool::new(false),
             server: Mutex::new(None),
             last_used: Mutex::new(Instant::now()),
             agent: ureq::AgentBuilder::new()
@@ -175,31 +211,43 @@ impl ModelManager {
     }
 
     fn pid_file(&self) -> std::path::PathBuf {
-        support_dir().join(if self.generates_titles { "title-server.pid" } else { "llama-server.pid" })
+        support_dir().join(format!("{}.pid", self.purpose.server_name()))
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.server.lock().unwrap().is_some()
+        self.loaded.load(Ordering::Relaxed)
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading.load(Ordering::Relaxed)
     }
 
     /// Start (or reuse) llama-server for the active mode; returns its port.
     fn ensure(&self, cfg: &Config) -> Result<u16> {
-        let (spec, slots, ctx, requested_port) = if self.generates_titles {
-            (cfg.title_model(), 1, 4096, 0)
-        } else {
-            (cfg.active_model(), cfg.model.parallel.max(1), cfg.model.ctx_per_slot.max(2048), cfg.model.port)
+        let (spec, slots, ctx, requested_port) = match self.purpose {
+            Purpose::Titles => {
+                let ctx = if cfg.naming_mode == crate::config::Mode::Advanced { 8192 } else { 4096 };
+                (Some(cfg.title_model()), 1, ctx, 0)
+            }
+            Purpose::Decisions => (Some(cfg.active_model()), cfg.model.parallel.max(1), cfg.model.ctx_per_slot.max(2048), cfg.model.port),
+            Purpose::Embeddings => (None, 1, 4096, 0),
         };
-        let key = format!("{spec:?}|{slots}|{ctx}|{requested_port}|{}|{}|{:?}",
-            cfg.model.llama_server, cfg.model.gpu_layers, cfg.model.threads);
+        let gpu_layers = if self.purpose == Purpose::Embeddings { 0 } else { cfg.model.gpu_layers };
+        let adapter = (self.purpose == Purpose::Titles).then(|| cfg.title_adapter()).flatten();
+        let key = format!("{spec:?}|{slots}|{ctx}|{requested_port}|{}|{gpu_layers}|{:?}|{:?}|{adapter:?}",
+            cfg.model.llama_server, cfg.model.threads, cfg.search_embedding_gguf);
         let mut guard = self.server.lock().unwrap();
         if let Some(server) = guard.as_mut() {
             if server.key == key && matches!(server.child.try_wait(), Ok(None)) {
                 return Ok(server.port);
             }
+            self.loaded.store(false, Ordering::Relaxed);
             let _ = server.child.kill();
             let _ = server.child.wait();
             *guard = None;
         }
+        self.loading.store(true, Ordering::Relaxed);
+        let _reset_loading = ResetLoading(&self.loading);
         let pid_file = self.pid_file();
         kill_stale(&pid_file);
         let port = if requested_port == 0 { free_port()? } else { requested_port };
@@ -211,40 +259,57 @@ impl ModelManager {
         }
         let mut cmd = crate::platform::command(&server_path);
         cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()]);
-        if let Some(model) = &spec.gguf {
-            cmd.arg("-m").arg(model);
+        if let Some(spec) = spec {
+            if let Some(model) = &spec.gguf {
+                cmd.arg("-m").arg(model);
+            } else {
+                cmd.args(["-hf", &spec.hf]);
+            }
+            if let Some(projector) = &spec.mmproj {
+                cmd.arg("--mmproj").arg(projector);
+            } else if spec.gguf.is_none() {
+                if let Some(url) = &spec.mmproj_url {
+                    cmd.args(["--mmproj-url", url]);
+                }
+            }
         } else {
-            cmd.args(["-hf", &spec.hf]);
-        }
-        if let Some(projector) = &spec.mmproj {
-            cmd.arg("--mmproj").arg(projector);
-        } else if spec.gguf.is_none() {
-            if let Some(url) = &spec.mmproj_url {
-                cmd.args(["--mmproj-url", url]);
+            cmd.args(["--embeddings", "--pooling", "mean"]);
+            if let Some(path) = &cfg.search_embedding_gguf {
+                cmd.arg("-m").arg(path);
+            } else {
+                cmd.args(["--model-url", SEARCH_EMBEDDING_URL]);
             }
         }
-        if self.generates_titles {
+        if self.purpose == Purpose::Titles {
             cmd.args(["--reasoning", "off"]);
         }
+        let batch = match adapter {
+            Some(adapter) => {
+                cmd.arg("--lora").arg(adapter);
+                512
+            }
+            None if self.purpose == Purpose::Titles => 4096,
+            None => ctx,
+        };
         cmd.args([
             "-c",
             &(ctx * slots).to_string(),
             "-np",
             &slots.to_string(),
             "-b",
-            &ctx.to_string(),
+            &batch.to_string(),
             "-ub",
-            &ctx.to_string(),
+            &batch.to_string(),
             "-ngl",
-            &cfg.model.gpu_layers.to_string(),
+            &gpu_layers.to_string(),
         ]);
-        if cfg.model.gpu_layers == 0 {
+        if gpu_layers == 0 {
             cmd.args(["--device", "none", "--no-mmproj-offload", "--no-kv-offload", "--no-op-offload"]);
         }
         if let Some(t) = cfg.model.threads {
             cmd.args(["-t", &t.to_string()]);
         }
-        let log_file = log_path(if self.generates_titles { "title-server.log" } else { "llama-server.log" });
+        let log_file = log_path(&format!("{}.log", self.purpose.server_name()));
         let log = std::fs::File::create(&log_file)?;
         cmd.stdin(Stdio::null())
             .stdout(log.try_clone()?)
@@ -259,8 +324,14 @@ impl ModelManager {
         let _ = std::fs::write(&pid_file, child.id().to_string());
 
         let startup = (|| -> Result<()> {
-            let deadline = Instant::now() + Duration::from_secs(cfg.model.startup_timeout_secs);
+            let timeout = if self.purpose == Purpose::Embeddings {
+                cfg.model.startup_timeout_secs.min(120)
+            } else {
+                cfg.model.startup_timeout_secs
+            };
+            let deadline = Instant::now() + Duration::from_secs(timeout);
             let health = format!("http://127.0.0.1:{port}/health");
+            let mut poll = Duration::from_millis(25);
             loop {
                 if let Some(status) = child.try_wait()? {
                     bail!("llama-server exited ({status}).\n{}", log_tail(&log_file));
@@ -271,9 +342,10 @@ impl ModelManager {
                 if Instant::now() > deadline {
                     bail!("llama-server did not become ready in time.\n{}", log_tail(&log_file));
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(poll);
+                poll = (poll * 2).min(Duration::from_millis(200));
             }
-            if !self.generates_titles {
+            if self.purpose == Purpose::Decisions {
                 let models: Value = self.agent.get(&format!("http://127.0.0.1:{port}/v1/models"))
                     .call().map_err(|e| anyhow!("{e}"))?.into_json()?;
                 let decisions = models["data"].as_array().into_iter().flatten().any(|m| {
@@ -292,6 +364,7 @@ impl ModelManager {
             return Err(error);
         }
         *guard = Some(Server { child, port, key });
+        self.loaded.store(true, Ordering::Relaxed);
         *self.last_used.lock().unwrap() = Instant::now();
         Ok(port)
     }
@@ -314,12 +387,33 @@ impl ModelManager {
         choice["message"]["content"].as_str().map(str::to_owned).context("title model returned no text")
     }
 
+    pub fn embeddings(&self, cfg: &Config, input: &[String]) -> Result<Vec<Vec<f32>>> {
+        #[derive(serde::Deserialize)]
+        struct Embedding {
+            index: usize,
+            embedding: Vec<f32>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Response {
+            data: Vec<Embedding>,
+        }
+        let response = self.post(cfg, "/v1/embeddings", &json!({"input": input}))?;
+        let mut data: Vec<Embedding> = serde_json::from_value::<Response>(response)?.data;
+        data.sort_unstable_by_key(|row| row.index);
+        if data.len() != input.len() || data.iter().enumerate().any(|(i, row)| {
+            row.index != i || row.embedding.len() != 384 || row.embedding.iter().any(|v| !v.is_finite())
+        }) {
+            bail!("expected one 384-dimensional E5 vector per input");
+        }
+        Ok(data.into_iter().map(|row| row.embedding).collect())
+    }
+
     fn post(&self, cfg: &Config, endpoint: &str, body: &Value) -> Result<Value> {
         self.active.fetch_add(1, Ordering::SeqCst);
         let result = (|| -> Result<Value> {
             let port = self.ensure(cfg)?;
             let mut request = self.agent.post(&format!("http://127.0.0.1:{port}{endpoint}"));
-            if self.generates_titles {
+            if self.purpose != Purpose::Decisions {
                 request = request.timeout(Duration::from_secs(90));
             }
             match request.send_json(body.clone()) {
@@ -353,6 +447,7 @@ impl ModelManager {
 
     fn stop(&self, server: Option<Server>) {
         if let Some(mut server) = server {
+            self.loaded.store(false, Ordering::Relaxed);
             #[cfg(unix)]
             {
                 crate::platform::terminate(server.child.id());

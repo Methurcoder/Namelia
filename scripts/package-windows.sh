@@ -9,10 +9,17 @@ cd "$(dirname "$0")/.."
 LLAMA_TAG="${LLAMA_TAG:-b12844}"   # needs /v1/systemone (llama.cpp >= v1.0.0)
 TARGET="${TARGET:-x86_64-pc-windows-gnu}"
 OUT=dist/Namelia-Windows-x64
+RELEASE_DIR="${CARGO_TARGET_DIR:-target}/$TARGET/release"
+ADAPTER="${NAMELIA_450M_OCR_ADAPTER:-packaging/models/namelia-450m-ocr-role-lora.gguf}"
+test -f "$ADAPTER"
 cargo build --release --target "$TARGET" --features gui --bins
 rm -rf "$OUT" && mkdir -p "$OUT/llama" dist/cache
-cp "target/$TARGET/release/namelia-gui.exe" "$OUT/Namelia.exe"
-cp "target/$TARGET/release/namelia.exe" "$OUT/namelia-cli.exe"
+cp "$RELEASE_DIR/namelia-gui.exe" "$OUT/Namelia.exe"
+cp "$RELEASE_DIR/namelia.exe" "$OUT/namelia-cli.exe"
+
+# Bundle the trained OCR-role adapter next to the Windows executables.
+cp "$ADAPTER" "$OUT/namelia-450m-ocr-role-lora.gguf"
+cp packaging/models/LFM-OPEN-LICENSE.txt "$OUT/LFM-OPEN-LICENSE.txt"
 ZIP="dist/cache/llama-$LLAMA_TAG-bin-win-cpu-x64.zip"
 [ -f "$ZIP" ] || curl -fL -o "$ZIP" "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG/llama-$LLAMA_TAG-bin-win-cpu-x64.zip"
 unzip -q -o "$ZIP" -d "$OUT/llama"
@@ -22,6 +29,7 @@ find "$OUT/llama" -maxdepth 1 -name 'llama-*-impl.dll' ! -name 'llama-server-imp
 cp packaging/THIRD_PARTY_NOTICES.txt "$OUT/THIRD_PARTY_NOTICES.txt"
 cp packaging/README-Windows.txt "$OUT/README.txt"
 cp LICENSE "$OUT/LICENSE.txt"
+python3 scripts/package-update.py --mark-windows "$OUT"
 rm -f dist/Namelia-Windows-x64.zip
 (cd dist && zip -qr Namelia-Windows-x64.zip Namelia-Windows-x64)
 ls -la dist/Namelia-Windows-x64.zip

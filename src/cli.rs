@@ -17,6 +17,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(hide = true)]
+    UpdateCheck,
+    #[command(hide = true)]
+    UpdatePrepare { tag: String, root: PathBuf, pid: u32 },
+    #[command(hide = true)]
+    UpdateApply { pid: u32, root: PathBuf, work: PathBuf, helper_dir: PathBuf },
     /// Resident menu-bar app (watcher + search UI). Default when no command is given.
     App,
     /// Resident watcher without UI.
@@ -62,6 +68,9 @@ enum Cmd {
         /// Restrict the result to images or videos.
         #[arg(long, value_enum)]
         media: Option<search::SearchMedia>,
+        /// Also include matching folders alongside file hits.
+        #[arg(long)]
+        include_folders: bool,
         /// Reveal result N in Finder (records it as positive feedback).
         #[arg(long)]
         open: Option<usize>,
@@ -151,6 +160,9 @@ fn notify_daemon_reload() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd.unwrap_or(Cmd::App) {
+        Cmd::UpdateCheck => println!("{}", serde_json::to_string(&crate::update::check()?)?),
+        Cmd::UpdatePrepare { tag, root, pid } => crate::update::prepare(&tag, &root, pid)?,
+        Cmd::UpdateApply { pid, root, work, helper_dir } => crate::update::apply(pid, &root, &work, &helper_dir)?,
         Cmd::App => {
             #[cfg(feature = "gui")]
             {
@@ -230,14 +242,14 @@ fn run() -> Result<()> {
                 eprintln!("(dry run — add --apply to rename)");
             }
         }
-        Cmd::Search { query, limit, folder, media, open, json: as_json } => {
+        Cmd::Search { query, limit, folder, media, include_folders, open, json: as_json } => {
             let q = query.join(" ");
             if q.trim().is_empty() {
                 bail!("empty query");
             }
             let t = std::time::Instant::now();
             let folder = folder.map(|f| crate::fsutil::canon(&f)).transpose()?;
-            let scope = search::SearchScope { folder, media };
+            let scope = search::SearchScope { folder, media, include_folders };
             let (hits, local) = match daemon::client(&json!({"cmd": "search", "query": q, "limit": limit, "scope": scope})) {
                 Some(r) => (serde_json::from_value::<Vec<serde_json::Value>>(r?["hits"].clone())?, None),
                 None => {

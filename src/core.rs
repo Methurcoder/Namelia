@@ -12,15 +12,18 @@ use anyhow::{bail, Context, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub struct Core {
     cfg: RwLock<Config>,
     pub db: Mutex<Db>,
     pub model: ModelManager,
     pub titles: ModelManager,
+    pub semantic: Arc<search::SemanticIndex>,
     pub paused: AtomicBool,
     pub reload: AtomicBool,
+    pub stopping: AtomicBool,
+    pub index_wake: AtomicBool,
     pub log: Mutex<Vec<String>>,
     /// Desktop UI hook: requests from other processes (Explorer menu, URLs) are delivered here.
     ui_sink: Mutex<Option<Box<dyn Fn(serde_json::Value) + Send>>>,
@@ -39,8 +42,11 @@ impl Core {
             db: Mutex::new(db),
             model: ModelManager::new(),
             titles: ModelManager::for_titles(),
+            semantic: Arc::new(search::SemanticIndex::new()),
             paused: AtomicBool::new(false),
             reload: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            index_wake: AtomicBool::new(true),
             log: Mutex::new(Vec::new()),
             ui_sink: Mutex::new(None),
         })
@@ -70,6 +76,10 @@ impl Core {
         *self.cfg.write().unwrap() = c;
         self.reload.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    pub fn trigger_content_index(&self) {
+        self.index_wake.store(true, Ordering::Release);
     }
 
     pub fn reload_cfg(&self) -> Result<()> {
@@ -110,24 +120,21 @@ impl Core {
         let cfg = self.cfg();
         let hash = media::hash_file(path)?;
         let japanese = cfg.japanese();
-        let title_model = namer::title_model_id(&cfg);
-        let dup = {
-            let db = self.db.lock().unwrap();
-            db.by_hash(&hash)?
-                .into_iter()
-                .filter(|r| r.path != path && r.auto_name.is_some())
-                .find_map(|r| {
-                    let ctx = serde_json::from_str::<NamingCtx>(r.naming_ctx.as_deref()?).ok()?;
-                    (ctx.version == namer::naming_version(&ctx.kind)
-                        && ctx.japanese == japanese
-                        && ctx.title_model.as_deref() == Some(title_model.as_str())
-                        && (ctx.model_used || matches!(ctx.category.as_str(), "chat" | "product_intro")))
-                        .then_some((r, ctx))
-                })
-        };
+        let same_content = self.db.lock().unwrap().by_hash(&hash)?;
+        let dup = same_content.iter()
+            .filter(|r| r.path != path && r.auto_name.is_some())
+            .find_map(|r| {
+                let ctx = serde_json::from_str::<NamingCtx>(r.naming_ctx.as_deref()?).ok()?;
+                let title_model = namer::title_model_id_for_kind(&cfg, &ctx.kind);
+                (ctx.version == namer::naming_version(&ctx.kind)
+                    && ctx.japanese == japanese
+                    && ctx.title_model.as_deref() == Some(title_model.as_str())
+                    && (ctx.model_used || matches!(ctx.category.as_str(), "chat" | "product_intro")))
+                    .then_some((r, ctx))
+            });
         if let Some((d, ctx)) = dup {
             let date = if cfg.wants_date() {
-                d.capture_date.or_else(|| media::capture_date(path))
+                d.capture_date.clone().or_else(|| media::capture_date(path))
             } else {
                 None
             };
@@ -138,13 +145,22 @@ impl Core {
                     ext: ext_of(path).map(|e| e.to_lowercase()),
                     kind: namer::kind_of(path),
                     date,
-                    ocr_text: d.ocr_text.unwrap_or_default(),
+                    ocr_text: d.ocr_text.clone().unwrap_or_default(),
+                    ocr_failed: false,
                     ctx,
                 },
                 hash,
             ));
         }
-        let p = namer::analyze(&cfg, &self.model, &self.titles, path)?;
+        let cached_ocr = if cfg.store_ocr_text && namer::kind_of(path) == Kind::Image {
+            same_content.into_iter()
+                .filter(|r| r.ocr_text.as_deref().is_some_and(|s| !s.trim().is_empty()))
+                .max_by_key(|r| (r.path == path, r.analyzed_at, r.id))
+                .and_then(|r| r.ocr_text)
+        } else {
+            None
+        };
+        let p = namer::analyze(&cfg, &self.model, &self.titles, path, cached_ocr)?;
         Ok((p, hash))
     }
 
@@ -159,13 +175,21 @@ impl Core {
         let path = fsutil::canon(path).with_context(|| format!("{}", path.display()))?;
         let row = self.row_for(&path)?;
         let (prop, hash) = self.propose(&path)?;
+        let same_hash = row.hash.as_deref() == Some(hash.as_str());
+        let ocr_to_store = resolve_ocr_to_store(
+            cfg.store_ocr_text,
+            &prop.ocr_text,
+            prop.ocr_failed,
+            row.ocr_text.as_deref(),
+            same_hash,
+        );
         {
             let db = self.db.lock().unwrap();
             db.set_analysis(
                 row.id,
                 &hash,
                 prop.kind.as_str(),
-                cfg.store_ocr_text.then_some(prop.ocr_text.as_str()),
+                ocr_to_store,
                 Some(&serde_json::to_string(&prop.ctx)?),
                 prop.date.as_deref(),
             )?;
@@ -173,7 +197,14 @@ impl Core {
         if auto && prop.ctx.title_error.is_some() {
             self.log(format!("AI title generation unavailable: {}", prop.ctx.title_error.as_deref().unwrap_or_default()));
         }
-        if !apply || (auto && (prop.ctx.blank || prop.ctx.title_error.is_some())) {
+        let incomplete_image = cfg!(target_os = "macos") && prop.kind == Kind::Image && prop.ocr_failed;
+        if incomplete_image && cfg.store_ocr_text {
+            self.trigger_content_index();
+        }
+        // A visual-only suggestion is useful for review, but an automatic rename needs OCR to finish.
+        if !apply || (auto && (prop.ctx.blank || prop.ctx.title_error.is_some()
+            || incomplete_image))
+        {
             return Ok((prop, None));
         }
         let dir = path.parent().context("no parent dir")?;
@@ -187,6 +218,53 @@ impl Core {
         db.set_auto_name(row.id, Some(&name_of(&target)))?;
         db.add_history(row.id, "rename", &path, &target, None)?;
         Ok((prop, Some(target)))
+    }
+
+    /// Extract searchable text/title metadata for `path` without calling an LLM or renaming it.
+    pub fn index_file_content(&self, path: &Path) -> Result<bool> {
+        let cfg = self.cfg();
+        let path = fsutil::canon(path).with_context(|| format!("{}", path.display()))?;
+        let row = self.row_for(&path)?;
+        let hash = media::hash_file(&path)?;
+        let extracted = namer::inspect_for_search(&cfg, &path)?;
+        let same_hash = row.hash.as_deref() == Some(hash.as_str());
+        let ocr_to_store = resolve_ocr_to_store(
+            cfg.store_ocr_text,
+            &extracted.ocr_text,
+            extracted.ocr_failed,
+            row.ocr_text.as_deref(),
+            same_hash,
+        );
+        let preserve_ctx = (row.auto_name.is_some() && row.naming_ctx.is_some())
+            || row
+                .naming_ctx
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<NamingCtx>(s).ok())
+                .is_some_and(|c| c.generated_title);
+        let ctx_json = if preserve_ctx {
+            row.naming_ctx.clone()
+        } else {
+            Some(serde_json::to_string(&extracted.ctx)?)
+        };
+        let capture_date = extracted.date.or(row.capture_date);
+        {
+            let db = self.db.lock().unwrap();
+            db.set_analysis(
+                row.id,
+                &hash,
+                extracted.kind.as_str(),
+                ocr_to_store,
+                ctx_json.as_deref(),
+                capture_date.as_deref(),
+            )?;
+        }
+        Ok(!extracted.ocr_failed)
+    }
+
+    /// Re-run full analysis (with AI title fallback when needed) without renaming the file on disk.
+    pub fn recover_file_analysis(&self, path: &Path) -> Result<bool> {
+        let (prop, _) = self.name_file_opts(path, false, true)?;
+        Ok(prop.ctx.title_error.is_none() && !prop.ocr_failed)
     }
 
     /// Rename to a name the user picked (from the candidates or typed). Keeps history; a name that
@@ -220,9 +298,13 @@ impl Core {
             .as_deref()
             .and_then(|c| serde_json::from_str::<NamingCtx>(c).ok())
             .map(|c| c.chosen);
-        let is_model = model_choice.as_deref().map(|c| stem.contains(&fsutil::sanitize_sep(c, 200, &cfg.word_separator))).unwrap_or(false);
+        let is_model = model_choice
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+            .map(|c| stem.contains(&fsutil::sanitize_sep(c, 200, &cfg.word_separator)))
+            .unwrap_or(false);
         db.set_auto_name(row.id, is_model.then(|| name_of(&target)).as_deref())?;
-        if cfg.collect_feedback && !is_model && row.naming_ctx.is_some() {
+        if cfg.collect_feedback && !is_model && model_choice.as_deref().is_some_and(|c| !c.trim().is_empty()) {
             let _ = db.add_feedback(
                 "naming",
                 &json!({
@@ -354,8 +436,10 @@ impl Core {
 
     /// Record everything already in the watched folders (these are NOT auto-renamed).
     pub fn scan_baseline(&self) -> Result<usize> {
+        const BATCH: usize = 500;
         let cfg = self.cfg();
         let mut n = 0;
+        let mut batch = Vec::with_capacity(BATCH);
         for d in &cfg.watch_dirs {
             let mut stack = vec![d.clone()];
             while let Some(dir) = stack.pop() {
@@ -375,20 +459,17 @@ impl Core {
                     if !ft.is_file() {
                         continue;
                     }
-                    let db = self.db.lock().unwrap();
-                    if db.by_path(&p)?.is_some() {
-                        continue;
+                    let Ok((dev, ino, bt)) = identity(&p) else { continue };
+                    batch.push((p, dev, ino, bt));
+                    if batch.len() >= BATCH {
+                        n += self.db.lock().unwrap().record_baseline_batch(&batch)?;
+                        batch.clear();
                     }
-                    let (dev, ino, bt) = identity(&p)?;
-                    match db.by_inode(dev, ino, bt)? {
-                        Some(r) if !r.path.exists() => db.set_path(r.id, &p)?,
-                        _ => {
-                            db.insert_seen(&p, dev, ino, bt)?;
-                        }
-                    }
-                    n += 1;
                 }
             }
+        }
+        if !batch.is_empty() {
+            n += self.db.lock().unwrap().record_baseline_batch(&batch)?;
         }
         Ok(n)
     }
@@ -492,14 +573,17 @@ impl Core {
     }
 
     fn maybe_auto_name(&self, path: &Path, cfg: &Config) -> Result<()> {
-        if !cfg.auto_rename || self.paused.load(Ordering::SeqCst) {
+        if self.paused.load(Ordering::SeqCst) {
             return Ok(());
         }
         let kind = namer::kind_of(path);
         if !matches!(kind, Kind::Image | Kind::Video | Kind::Document | Kind::Audio) {
             return Ok(());
         }
-        if cfg.rename_only_generic_names && !fsutil::is_generic_name(&stem_of(path)) {
+        if !cfg.auto_rename || (cfg.rename_only_generic_names && !fsutil::is_generic_name(&stem_of(path))) {
+            if cfg.store_ocr_text {
+                let _ = self.index_file_content(path);
+            }
             return Ok(());
         }
         let t = std::time::Instant::now();
@@ -522,8 +606,19 @@ impl Core {
 
     pub fn search(&self, query: &str, limit: usize, scope: &search::SearchScope) -> Result<Vec<Hit>> {
         let cfg = self.cfg();
-        let rows = self.db.lock().unwrap().all_files()?;
-        search::search(&cfg, &self.model, rows, query, limit, scope)
+        search::search_cached(&cfg, &self.model, &self.semantic, &self.db, query, limit, scope)
+    }
+
+    pub fn search_streaming<F: FnMut(search::SearchUpdate)>(
+        &self,
+        query: &str,
+        limit: usize,
+        scope: &search::SearchScope,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_update: F,
+    ) -> Result<Vec<Hit>> {
+        let cfg = self.cfg();
+        search::search_cached_streaming(&cfg, &self.model, &self.semantic, &self.db, query, limit, scope, cancel, on_update)
     }
 
     /// User opened a search hit: positive example (hits ranked above it: weak negatives).
@@ -539,6 +634,24 @@ impl Core {
             .add_feedback("search", &json!({"query": query, "opened": opened, "skipped": above}));
     }
 
+    pub fn search_model_loaded(&self) -> bool {
+        let c = self.cfg();
+        if c.search_semantic {
+            self.semantic.is_loaded()
+        } else {
+            self.model.is_loaded()
+        }
+    }
+
+    pub fn search_model_loading(&self) -> bool {
+        let c = self.cfg();
+        if c.search_semantic {
+            self.semantic.is_loading() || self.model.is_loading()
+        } else {
+            self.model.is_loading()
+        }
+    }
+
     pub fn status(&self) -> String {
         let cfg = self.cfg();
         let (files, hist, fb) = self.db.lock().unwrap().counts().unwrap_or((0, 0, 0));
@@ -546,9 +659,61 @@ impl Core {
             "{} | mode: {:?} | model: {} | watching {} folder(s) | files {files}, operations {hist}, feedback {fb} | convert-on-ext-change: {}",
             if self.paused.load(Ordering::SeqCst) { "paused" } else { "running" },
             cfg.mode,
-            if self.model.is_loaded() || self.titles.is_loaded() { "loaded" } else { "unloaded" },
+            if self.model.is_loaded() || self.titles.is_loaded() || self.semantic.is_loaded() { "loaded" } else { "unloaded" },
             cfg.watch_dirs.len(),
             if cfg.convert_on_extension_change { "on" } else { "off" },
         )
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.semantic.shutdown();
+    }
+}
+
+fn resolve_ocr_to_store<'a>(
+    store_ocr: bool,
+    new_ocr: &'a str,
+    ocr_failed: bool,
+    existing_ocr: Option<&'a str>,
+    same_hash: bool,
+) -> Option<&'a str> {
+    if !store_ocr {
+        return None;
+    }
+    if !new_ocr.trim().is_empty() {
+        return Some(new_ocr);
+    }
+    let prev = existing_ocr.filter(|s| !s.trim().is_empty());
+    if ocr_failed {
+        // The new hash and saved OCR must describe the same bytes.
+        return prev.filter(|_| same_hash);
+    }
+    if same_hash && prev.is_some() {
+        return prev;
+    }
+    Some("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_ocr_to_store;
+
+    #[test]
+    fn ocr_preservation_handles_failures_and_same_hash() {
+        assert_eq!(resolve_ocr_to_store(false, "hello", false, Some("old"), true), None);
+        assert_eq!(resolve_ocr_to_store(true, "new text", false, Some("old"), true), Some("new text"));
+        // Failed recognition can preserve text only for the same content.
+        assert_eq!(resolve_ocr_to_store(true, "", true, Some("old"), true), Some("old"));
+        assert_eq!(resolve_ocr_to_store(true, "", true, Some("old"), false), None);
+        assert_eq!(resolve_ocr_to_store(true, "", true, Some(""), false), None);
+        assert_eq!(resolve_ocr_to_store(true, "", true, None, false), None);
+        // Same hash never wipes valid existing OCR even when a pass yields empty.
+        assert_eq!(resolve_ocr_to_store(true, "", false, Some("old"), true), Some("old"));
+        // Different/unseen file with clean empty OCR stores Some("").
+        assert_eq!(resolve_ocr_to_store(true, "", false, Some("old"), false), Some(""));
+        assert_eq!(resolve_ocr_to_store(true, "", false, None, false), Some(""));
     }
 }

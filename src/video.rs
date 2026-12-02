@@ -22,6 +22,19 @@ pub fn frames(src: &Path, count: usize, max: u32, dir: &Path) -> anyhow::Result<
     }
 }
 
+/// Read opening, demonstration and closing cards at separate timestamps, including repeated logos.
+pub fn demo_frames(src: &Path, dir: &Path) -> anyhow::Result<Vec<Frame>> {
+    let positions = [0.04, 0.30, 0.53, 0.75, 0.93, 0.95];
+    #[cfg(target_os = "macos")]
+    {
+        av::at_positions(src, &positions, 1152, dir)
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::sample_video_at(src, &positions, 1152, dir)
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod av {
 use super::Frame;
@@ -49,7 +62,11 @@ fn is_blank(p: &Preview) -> bool {
 pub(super) fn frames(src: &Path, count: usize, max: u32, dir: &Path) -> Result<Vec<Frame>> {
     // This runs on the engine's worker thread. Both methods are available on supported macOS
     // versions. Keep a bounded synchronous path so files that fail can use the ffmpeg fallback.
-    autoreleasepool(|_| unsafe { sample(src, count.clamp(1, 16), max, dir) })
+    autoreleasepool(|_| unsafe { sample(src, count.clamp(1, 16), max, dir, None) })
+}
+
+pub(super) fn at_positions(src: &Path, positions: &[f64], max: u32, dir: &Path) -> Result<Vec<Frame>> {
+    autoreleasepool(|_| unsafe { sample(src, positions.len(), max, dir, Some(positions)) })
 }
 
 fn position(fraction: f64) -> f64 {
@@ -60,7 +77,7 @@ fn position(fraction: f64) -> f64 {
 }
 
 #[allow(deprecated)] // Synchronous work runs off the UI thread, against a local file.
-unsafe fn sample(src: &Path, count: usize, max: u32, dir: &Path) -> Result<Vec<Frame>> {
+unsafe fn sample(src: &Path, count: usize, max: u32, dir: &Path, positions: Option<&[f64]>) -> Result<Vec<Frame>> {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&src.to_string_lossy()));
     let asset = AVURLAsset::assetWithURL(&url);
     let seconds = asset.duration().seconds();
@@ -70,7 +87,8 @@ unsafe fn sample(src: &Path, count: usize, max: u32, dir: &Path) -> Result<Vec<F
     let generator = AVAssetImageGenerator::initWithAsset(AVAssetImageGenerator::alloc(), &asset);
     generator.setAppliesPreferredTrackTransform(true);
     generator.setMaximumSize(CGSize::new(max.into(), max.into()));
-    let tolerance = CMTime::with_seconds((seconds * 0.006).min(0.15), 600);
+    let max_tolerance = if positions.is_some() { 0.1 } else { 0.15 };
+    let tolerance = CMTime::with_seconds((seconds * 0.006).min(max_tolerance), 600);
     generator.setRequestedTimeToleranceBefore(tolerance);
     generator.setRequestedTimeToleranceAfter(tolerance);
 
@@ -78,8 +96,10 @@ unsafe fn sample(src: &Path, count: usize, max: u32, dir: &Path) -> Result<Vec<F
     let mut previous = None;
     for i in 0..count {
         let mut best: Option<(f32, f64, Retained<CGImage>, Preview)> = None;
-        for offset in [1.0 / 3.0, 2.0 / 3.0] {
-            let p = position((i as f64 + offset) / count as f64);
+        let usual = [position((i as f64 + 1.0 / 3.0) / count as f64),
+                     position((i as f64 + 2.0 / 3.0) / count as f64)];
+        let samples = positions.map_or(&usual[..], |p| &p[i..i+1]);
+        for &p in samples {
             let t = CMTime::with_seconds(p * seconds, 600);
             let mut actual = t;
             let Ok(image) = generator.copyCGImageAtTime_actualTime_error(t, &mut actual) else {
@@ -94,7 +114,7 @@ unsafe fn sample(src: &Path, count: usize, max: u32, dir: &Path) -> Result<Vec<F
             }
         }
         if let Some((_, position, image, preview)) = best {
-            if previous.as_ref().is_some_and(|last| difference(last, &preview) < 0.002) {
+            if positions.is_none() && previous.as_ref().is_some_and(|last| difference(last, &preview) < 0.002) {
                 continue;
             }
             let path = dir.join(format!("sample_{i:02}.jpg"));
@@ -193,7 +213,8 @@ pub fn audio_parts(src: &Path, dir: &Path, focus: f64) -> Vec<String> {
             .map(|b| STANDARD.encode(b))
             .collect();
     }
-    audio_windows(duration, focus).into_iter().enumerate().filter_map(|(i, (start, duration))| {
+    let windows = audio_windows(duration, focus);
+    let extract = |i: usize, start: f64, duration: f64| -> Option<String> {
         let file = dir.join(format!("audio_{i}.wav"));
         let status = crate::platform::command("ffmpeg")
             .args(["-v", "error", "-nostdin", "-ss", &format!("{start:.3}"), "-i"])
@@ -208,7 +229,23 @@ pub fn audio_parts(src: &Path, dir: &Path, focus: f64) -> Vec<String> {
         }
         let bytes = std::fs::read(file).ok()?;
         audible_wav(&bytes).then(|| STANDARD.encode(bytes))
-    }).collect()
+    };
+    if windows.len() <= 1 {
+        return windows.into_iter().enumerate()
+            .filter_map(|(i, (start, len))| extract(i, start, len))
+            .collect();
+    }
+    let slots: Vec<std::sync::Mutex<Option<String>>> =
+        (0..windows.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for (i, &(start, len)) in windows.iter().enumerate() {
+            let slot = &slots[i];
+            s.spawn(move || {
+                *slot.lock().unwrap() = extract(i, start, len);
+            });
+        }
+    });
+    slots.into_iter().filter_map(|m| m.into_inner().unwrap()).collect()
 }
 
 // FFmpeg writes a 16-bit mono PCM WAV. Ignore headers and silent tracks.

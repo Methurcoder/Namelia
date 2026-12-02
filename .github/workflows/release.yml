@@ -25,6 +25,8 @@ jobs:
           New-Item -ItemType Directory -Force "$out/llama" | Out-Null
           Copy-Item target/release/namelia-gui.exe "$out/Namelia.exe"
           Copy-Item target/release/namelia.exe "$out/namelia-cli.exe"
+          Copy-Item packaging/models/namelia-450m-ocr-role-lora.gguf "$out/namelia-450m-ocr-role-lora.gguf"
+          Copy-Item packaging/models/LFM-OPEN-LICENSE.txt "$out/LFM-OPEN-LICENSE.txt"
           $zip = "llama.zip"
           Invoke-WebRequest "https://github.com/ggml-org/llama.cpp/releases/download/$env:LLAMA_TAG/llama-$env:LLAMA_TAG-bin-win-cpu-x64.zip" -OutFile $zip
           Expand-Archive $zip -DestinationPath "$out/llama" -Force
@@ -33,6 +35,7 @@ jobs:
           Copy-Item packaging/THIRD_PARTY_NOTICES.txt "$out/THIRD_PARTY_NOTICES.txt"
           Copy-Item packaging/README-Windows.txt "$out/README.txt"
           Copy-Item LICENSE "$out/LICENSE.txt"
+          python scripts/package-update.py --mark-windows $out
           Compress-Archive -Path $out -DestinationPath dist/Namelia-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
@@ -64,6 +67,22 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+      - name: Prepare full and differential update assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml)
+          test "${GITHUB_REF_NAME}" = "v$version"
+          mkdir -p dist/previous
+          # A first release, or an older release without these ZIPs, can ship full updates.
+          if previous=$(gh release view --json tagName --jq .tagName) && [ "$previous" != "$GITHUB_REF_NAME" ]; then
+            for asset in Namelia-macOS-Preview.zip Namelia-Windows-x64.zip; do
+              gh release download "$previous" --pattern "$asset" --dir dist/previous || echo "Previous $asset unavailable"
+            done
+          fi
+          python3 scripts/package-update.py --tag "$GITHUB_REF_NAME" \
+            --macos dist/macos/Namelia-macOS-Preview.zip \
+            --windows dist/windows/Namelia-Windows-x64.zip --previous dist/previous --output dist/update
       - uses: softprops/action-gh-release@v2
         with:
           draft: true
@@ -71,3 +90,4 @@ jobs:
           files: |
             dist/windows/Namelia-Windows-x64.zip
             dist/macos/Namelia-macOS-Preview.zip
+            dist/update/*

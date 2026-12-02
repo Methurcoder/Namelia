@@ -35,48 +35,103 @@ final class SettingsStore: ObservableObject {
         do {
             try await Engine.shared.run(["config", "apply-json"], input: try e.encode(s))
             error = nil
+            AppState.shared.showSearchFolders = s.showSearchFolders ?? true
+            AppState.shared.refresh()
             saved = true
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             saved = false
-            AppState.shared.refresh()
         } catch {
             self.error = error.localizedDescription
         }
     }
 }
 
+private enum SettingsSection: String, CaseIterable, Identifiable {
+    case general, naming, models, conversion, search, updates
+
+    var id: Self { self }
+
+    var title: LocalizedStringKey {
+        switch self {
+        case .general: "一般"
+        case .naming: "命名"
+        case .models: "モデル"
+        case .conversion: "形式変換"
+        case .search: "検索と学習"
+        case .updates: "アップデート"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .general: "gearshape"
+        case .naming: "character.cursor.ibeam"
+        case .models: "cpu"
+        case .conversion: "arrow.triangle.2.circlepath"
+        case .search: "magnifyingglass"
+        case .updates: "arrow.down.circle"
+        }
+    }
+}
+
 struct SettingsView: View {
     @StateObject private var store = SettingsStore()
+    @State private var selection: SettingsSection? = .general
 
     var body: some View {
-        Group {
-            if let binding = Binding($store.settings) {
-                TabView {
-                    GeneralTab(s: binding).tabItem { Label("一般", systemImage: "gearshape") }
-                    NamingTab(s: binding).tabItem { Label("命名", systemImage: "character.cursor.ibeam") }
-                    ModelTab(s: binding).tabItem { Label("モデル", systemImage: "cpu") }
-                    ConvertTab(s: binding).tabItem { Label("形式変換", systemImage: "arrow.triangle.2.circlepath") }
-                    SearchTab(s: binding).tabItem { Label("検索と学習", systemImage: "magnifyingglass") }
+        HStack(spacing: 0) {
+            List(SettingsSection.allCases, selection: $selection) { section in
+                Label(section.title, systemImage: section.icon)
+                    .tag(section)
+            }
+            .listStyle(.sidebar)
+            .accessibilityLabel("設定項目")
+            .frame(width: 178)
+
+            Divider()
+
+            Group {
+                if let binding = Binding($store.settings) {
+                    detail(selection ?? .general, binding)
+                } else if let error = store.error {
+                    Text("設定を読み込めません: \(error)").padding()
+                } else {
+                    ProgressView()
                 }
-                .overlay(alignment: .bottomTrailing) {
-                    HStack(spacing: 6) {
-                        if let e = store.error {
-                            Text(e).foregroundStyle(.red)
-                        } else if store.saved {
-                            Label("保存しました", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if store.settings != nil && (store.error != nil || store.saved) {
+                    HStack {
+                        Spacer()
+                        if let error = store.error {
+                            Text(error).foregroundStyle(.red)
+                        } else {
+                            Label("保存しました", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(NameliaTheme.ok)
                         }
                     }
                     .font(.caption)
-                    .padding(10)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.bar)
                 }
-            } else if let e = store.error {
-                Text("設定を読み込めません: \(e)").padding()
-            } else {
-                ProgressView().padding(40)
             }
         }
-        .frame(width: 560, height: 470)
+        .tint(NameliaTheme.accent)
         .task { await store.load() }
+    }
+
+    @ViewBuilder
+    private func detail(_ section: SettingsSection, _ settings: Binding<NameliaSettings>) -> some View {
+        switch section {
+        case .general: GeneralTab(s: settings)
+        case .naming: NamingTab(s: settings)
+        case .models: ModelTab(s: settings)
+        case .conversion: ConvertTab(s: settings)
+        case .search: SearchTab(s: settings)
+        case .updates: UpdateView()
+        }
     }
 }
 
@@ -89,7 +144,7 @@ private struct GeneralTab: View {
 
     var body: some View {
         Form {
-            Section("監視するフォルダ") {
+            Section("監視・検索するフォルダ") {
                 ForEach(s.watchDirs, id: \.self) { dir in
                     HStack {
                         Image(systemName: "folder")
@@ -105,7 +160,7 @@ private struct GeneralTab: View {
                 Toggle("サブフォルダも監視する", isOn: $s.recursive)
             }
             Section("自動命名") {
-                Toggle("新しい画像・動画に自動で名前を付ける", isOn: $s.autoRename)
+                Toggle("新しい画像・動画・書類・音声に自動で名前を付ける", isOn: $s.autoRename)
                 Toggle("「IMG_1234」「スクリーンショット…」など機械的な名前だけ変更する", isOn: $s.renameOnlyGenericNames)
                     .disabled(!s.autoRename)
                 Toggle("名前を変えたら通知する", isOn: $s.notify)
@@ -133,7 +188,7 @@ private struct GeneralTab: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = true
-        panel.prompt = "監視する"
+        panel.prompt = String(localized: "監視する")
         if panel.runModal() == .OK {
             for u in panel.urls where !s.watchDirs.contains(u.path) { s.watchDirs.append(u.path) }
         }
@@ -146,7 +201,7 @@ private struct GeneralTab: View {
             try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
             try? FileManager.default.removeItem(at: link)
             try FileManager.default.createSymbolicLink(at: link, withDestinationURL: Engine.shared.binary)
-            cliMessage = "~/.local/bin/namelia を作成しました"
+            cliMessage = String(localized: "~/.local/bin/namelia を作成しました")
         } catch {
             cliMessage = error.localizedDescription
         }
@@ -180,16 +235,60 @@ private struct NamingTab: View {
         s.wordSeparator = new
     }
 
-    static func sample(_ t: String, _ sep: String) -> String {
-        let name = ["請求書", "山田商店", "10月分"].joined(separator: sep)
+    private var isEnglish: Bool {
+        if s.nameLanguage == "en" { return true }
+        if s.nameLanguage == "ja" { return false }
+        return !Locale.preferredLanguages.first.orEmpty.hasPrefix("ja")
+    }
+
+    static func sample(_ t: String, _ sep: String, _ words: [String], ext: String = "pdf") -> String {
+        let name = words.joined(separator: sep)
         let out = t.replacingOccurrences(of: "{date}", with: "2026-11-29")
             .replacingOccurrences(of: "{ymd}", with: "20261129")
             .replacingOccurrences(of: "{name}", with: name)
-        return out + ".pdf"
+        return out + "." + ext
+    }
+
+    private func formatExample(_ template: String) -> String {
+        let words = isEnglish ? ["Invoice", "Yamada", "Oct"] : ["請求書", "山田商店", "10月分"]
+        return Self.sample(template, sep, words)
+    }
+
+    private var previewRows: [(String, String)] {
+        let t = template.wrappedValue
+        if isEnglish {
+            return [
+                ("IMG_5501.jpg", Self.sample(t, sep, ["Starbucks", "Coffee"], ext: "jpg")),
+                ("download (1).pdf", Self.sample(t, sep, ["Invoice", "Yamada", "Oct"], ext: "pdf")),
+                ("New Recording 3.m4a", Self.sample(t, sep, ["Launch", "Prep", "Memo"], ext: "m4a")),
+            ]
+        }
+        return [
+            ("IMG_5501.jpg", Self.sample(t, sep, ["スターバックス", "コーヒー"], ext: "jpg")),
+            ("download (1).pdf", Self.sample(t, sep, ["請求書", "山田商店", "10月分"], ext: "pdf")),
+            ("新規録音 3.m4a", Self.sample(t, sep, ["新製品", "発売日", "準備メモ"], ext: "m4a")),
+        ]
     }
 
     var body: some View {
         Form {
+            Section("仕上がりプレビュー") {
+                ForEach(previewRows, id: \.0) { old, new in
+                    HStack(spacing: 8) {
+                        Text(old)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .strikethrough()
+                            .lineLimit(1)
+                        Image(systemName: "arrow.right")
+                            .font(.caption2)
+                            .foregroundStyle(NameliaTheme.accent)
+                        Text(new)
+                            .font(.caption.monospaced().weight(.semibold))
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                }
+            }
             Section {
                 Picker("名前の言語", selection: $s.nameLanguage) {
                     Text("システムに合わせる").tag("auto")
@@ -198,10 +297,10 @@ private struct NamingTab: View {
                 }
                 Picker("形式", selection: template) {
                     ForEach(Self.presets, id: \.self) { t in
-                        Text(Self.sample(t, sep)).tag(t)
+                        Text(formatExample(t)).tag(t)
                     }
                     if !Self.presets.contains(template.wrappedValue) {
-                        Text("カスタム: \(Self.sample(template.wrappedValue, sep))").tag(template.wrappedValue)
+                        Text("カスタム: \(formatExample(template.wrappedValue))").tag(template.wrappedValue)
                     }
                 }
                 Picker("単語の区切り", selection: Binding(get: { sep }, set: { setSeparator($0) })) {
@@ -228,6 +327,10 @@ private struct NamingTab: View {
     }
 }
 
+private extension Optional where Wrapped == String {
+    var orEmpty: String { self ?? "" }
+}
+
 private struct ModelTab: View {
     @Binding var s: NameliaSettings
     @State private var showAdvanced = false
@@ -235,7 +338,7 @@ private struct ModelTab: View {
         Form {
             Section("命名モデル") {
                 Picker("命名モデル", selection: Binding(
-                    get: { s.namingMode ?? "advanced" },
+                    get: { s.namingMode ?? "standard" },
                     set: { s.namingMode = $0 }
                 )) {
                     Text("LFM3-Omni-2B（画像・動画・音声）").tag("advanced")
@@ -307,9 +410,16 @@ private struct SearchTab: View {
     var body: some View {
         Form {
             Section("検索") {
+                Toggle("検索画面に対象フォルダを表示", isOn: Binding(
+                    get: { s.showSearchFolders ?? true }, set: { s.showSearchFolders = $0 }
+                ))
+                Toggle("意味検索を使う（検索用データをこのMacに保存）", isOn: Binding(
+                    get: { s.searchSemantic ?? true }, set: { s.searchSemantic = $0 }
+                ))
                 Toggle("検索時に画像も見て判断する（文字のない写真に有効）", isOn: $s.searchUseImages)
                 Toggle("OCRの文字列を保存して検索を速くする", isOn: $s.storeOcrText)
-                Stepper("AIが比較する候補数: \(s.searchRerankTop)", value: $s.searchRerankTop, in: 10...200, step: 10)
+                Stepper("従来の検索でAIが比較する候補数: \(s.searchRerankTop)", value: $s.searchRerankTop, in: 10...200, step: 10)
+                    .disabled(s.searchSemantic ?? true)
             }
             Section {
                 Toggle("名前の修正や検索結果の選択を学習データとして記録する", isOn: $s.collectFeedback)
@@ -320,7 +430,7 @@ private struct SearchTab: View {
             } header: {
                 Text("学習")
             } footer: {
-                Text("データはこのMacの中だけに保存されます。要約や埋め込みは保存しません。")
+                Text("データはこのMac内に保存されます。意味検索ではファイル名とOCRの埋め込みを使います。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -334,7 +444,7 @@ private struct SearchTab: View {
         Task {
             do {
                 let out = try await Engine.shared.run(["sft", "export", url.path])
-                exportMessage = String(decoding: out, as: UTF8.self).components(separatedBy: " ").first.map { "\($0)件を書き出しました" }
+                exportMessage = String(decoding: out, as: UTF8.self).components(separatedBy: " ").first.map { String(localized: "\($0)件を書き出しました") }
             } catch {
                 exportMessage = error.localizedDescription
             }

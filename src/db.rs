@@ -1,11 +1,13 @@
 //! Local SQLite store: file identity (inode), original names, rename/convert history,
-//! raw OCR text (optional) and user feedback for SFT. No summaries or embeddings are stored.
+//! optional OCR and search embeddings, and user feedback for SFT.
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Db {
     conn: Connection,
+    files_gen: AtomicU64,
 }
 
 #[allow(dead_code)]
@@ -95,6 +97,10 @@ impl Db {
                seen_at INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS files_inode ON files(dev, inode);
              CREATE INDEX IF NOT EXISTS files_hash ON files(hash);
+             CREATE TABLE IF NOT EXISTS search_vectors(
+               file_id INTEGER PRIMARY KEY, input_key BLOB NOT NULL, vector BLOB NOT NULL);
+             CREATE TRIGGER IF NOT EXISTS clear_search_vector AFTER DELETE ON files
+               BEGIN DELETE FROM search_vectors WHERE file_id=old.id; END;
              CREATE TABLE IF NOT EXISTS history(
                id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, action TEXT NOT NULL,
                from_path TEXT NOT NULL, to_path TEXT NOT NULL, backup_path TEXT,
@@ -102,7 +108,103 @@ impl Db {
              CREATE TABLE IF NOT EXISTS feedback(
                id INTEGER PRIMARY KEY, task TEXT NOT NULL, payload TEXT NOT NULL, ts INTEGER NOT NULL);",
         )?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            files_gen: AtomicU64::new(1),
+        })
+    }
+
+    fn bump_files(&self) {
+        self.files_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Generation stamp combining in-connection `files` mutations and SQLite `PRAGMA data_version`
+    /// (which bumps on commits from any other connection/process).
+    pub fn files_stamp(&self) -> Result<(u64, i64)> {
+        let dv: i64 = self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        Ok((self.files_gen.load(Ordering::Relaxed), dv))
+    }
+
+    pub fn search_vectors(&self) -> Result<std::collections::HashMap<i64, ([u8; 32], Vec<f32>)>> {
+        let mut statement = self.conn.prepare("SELECT file_id, input_key, vector FROM search_vectors")?;
+        let mut rows = statement.query([])?;
+        let mut vectors = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let key: Vec<u8> = row.get(1)?;
+            let vector: Vec<u8> = row.get(2)?;
+            if let Ok(key) = key.try_into() {
+                if vector.len() == 384 * 4 {
+                    let decoded: Vec<_> = vector.chunks_exact(4)
+                        .map(|v| f32::from_le_bytes(v.try_into().unwrap())).collect();
+                    if decoded.iter().all(|v| v.is_finite()) {
+                        vectors.insert(row.get(0)?, (key, decoded));
+                    }
+                }
+            }
+        }
+        Ok(vectors)
+    }
+
+    pub fn save_search_vectors(&mut self, entries: &[(i64, [u8; 32], Vec<f32>)]) -> Result<()> {
+        let transaction = self.conn.transaction()?;
+        {
+            let mut statement = transaction.prepare(
+                "INSERT OR REPLACE INTO search_vectors(file_id, input_key, vector)
+                 SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM files WHERE id=?1)"
+            )?;
+            for (id, key, vector) in entries {
+                let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+                statement.execute(params![id, key.as_slice(), bytes])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Record newly discovered baseline files in a single transaction. Returns count of newly inserted/relinked rows.
+    pub fn record_baseline_batch(&mut self, entries: &[(PathBuf, u64, u64, i64)]) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut count = 0;
+        let ts = now();
+        {
+            let mut st_by_path = tx.prepare("SELECT 1 FROM files WHERE path=?1")?;
+            let mut st_by_inode = tx.prepare("SELECT id, path FROM files WHERE dev=?1 AND inode=?2 AND btime=?3")?;
+            let mut st_del_path = tx.prepare("DELETE FROM files WHERE path=?1 AND id<>?2")?;
+            let mut st_set_path = tx.prepare("UPDATE files SET path=?1 WHERE id=?2")?;
+            let mut st_insert = tx.prepare(
+                "INSERT INTO files(path, dev, inode, btime, original_name, seen_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            )?;
+            for (p, dev, ino, bt) in entries {
+                let ps = s(p);
+                if st_by_path.query_row([&ps], |_| Ok(())).optional()?.is_some() {
+                    continue;
+                }
+                let existing_inode = st_by_inode
+                    .query_row(params![*dev as i64, *ino as i64, *bt], |r| {
+                        Ok((r.get::<_, i64>(0)?, PathBuf::from(r.get::<_, String>(1)?)))
+                    })
+                    .optional()?;
+                match existing_inode {
+                    Some((id, old_path)) if !old_path.exists() => {
+                        st_del_path.execute(params![&ps, id])?;
+                        st_set_path.execute(params![&ps, id])?;
+                    }
+                    _ => {
+                        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        st_insert.execute(params![&ps, *dev as i64, *ino as i64, *bt, name, ts])?;
+                    }
+                }
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        if count > 0 {
+            self.bump_files();
+        }
+        Ok(count)
     }
 
     pub fn by_path(&self, p: &Path) -> Result<Option<FileRow>> {
@@ -146,6 +248,7 @@ impl Db {
             "INSERT INTO files(path, dev, inode, btime, original_name, seen_at) VALUES(?1,?2,?3,?4,?5,?6)",
             params![s(p), dev as i64, inode as i64, btime, name, now()],
         )?;
+        self.bump_files();
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -154,6 +257,7 @@ impl Db {
             .execute("DELETE FROM files WHERE path=?1 AND id<>?2", params![s(p), id])?;
         self.conn
             .execute("UPDATE files SET path=?1 WHERE id=?2", params![s(p), id])?;
+        self.bump_files();
         Ok(())
     }
 
@@ -162,12 +266,14 @@ impl Db {
             "UPDATE files SET dev=?1, inode=?2, btime=?3 WHERE id=?4",
             params![dev as i64, inode as i64, btime, id],
         )?;
+        self.bump_files();
         Ok(())
     }
 
     pub fn set_auto_name(&self, id: i64, name: Option<&str>) -> Result<()> {
         self.conn
             .execute("UPDATE files SET auto_name=?1 WHERE id=?2", params![name, id])?;
+        self.bump_files();
         Ok(())
     }
 
@@ -185,6 +291,7 @@ impl Db {
             "UPDATE files SET hash=?1, kind=?2, ocr_text=?3, naming_ctx=?4, capture_date=?5, analyzed_at=?6 WHERE id=?7",
             params![hash, kind, ocr_text, naming_ctx, capture_date, now(), id],
         )?;
+        self.bump_files();
         Ok(())
     }
 
@@ -259,5 +366,108 @@ impl Db {
         let h = self.conn.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
         let b = self.conn.query_row("SELECT COUNT(*) FROM feedback", [], |r| r.get(0))?;
         Ok((f, h, b))
+    }
+
+    /// Estimate per-folder activity from recent search opens (`feedback`) and non-undone file operations (`history`).
+    pub fn folder_hotness(&self) -> Result<std::collections::HashMap<PathBuf, f64>> {
+        let mut scores: std::collections::HashMap<PathBuf, f64> = std::collections::HashMap::new();
+        let now_ts = now();
+        let decay = |ts: i64| -> f64 {
+            let age_days = (now_ts - ts).max(0) as f64 / 86_400.0;
+            1.0 / (1.0 + age_days / 14.0)
+        };
+
+        let mut st_fb = self
+            .conn
+            .prepare("SELECT payload, ts FROM feedback WHERE task='search' ORDER BY id DESC LIMIT 500")?;
+        let mut rows_fb = st_fb.query([])?;
+        while let Some(r) = rows_fb.next()? {
+            let payload: String = r.get(0)?;
+            let ts: i64 = r.get(1)?;
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload) {
+                if let Some(opened) = v.get("opened").and_then(|x| x.as_str()) {
+                    if let Some(parent) = Path::new(opened).parent().filter(|p| !p.as_os_str().is_empty()) {
+                        *scores.entry(parent.to_path_buf()).or_default() += 3.0 * decay(ts);
+                    }
+                }
+            }
+        }
+
+        let mut st_hist = self
+            .conn
+            .prepare("SELECT to_path, ts FROM history WHERE undone=0 ORDER BY id DESC LIMIT 500")?;
+        let mut rows_hist = st_hist.query([])?;
+        while let Some(r) = rows_hist.next()? {
+            let to_path: String = r.get(0)?;
+            let ts: i64 = r.get(1)?;
+            if let Some(parent) = Path::new(&to_path).parent().filter(|p| !p.as_os_str().is_empty()) {
+                *scores.entry(parent.to_path_buf()).or_default() += 1.5 * decay(ts);
+            }
+        }
+
+        Ok(scores)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baseline_batch_inserts_skips_and_relinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&dir.path().join("test.sqlite")).unwrap();
+        let p1 = dir.path().join("a.png");
+        let p2 = dir.path().join("b.png");
+        std::fs::write(&p1, b"1").unwrap();
+        let inserted = db
+            .record_baseline_batch(&[(p1.clone(), 1, 100, 10), (p2.clone(), 1, 101, 10)])
+            .unwrap();
+        assert_eq!(inserted, 2);
+        // Repeating the same paths skips them.
+        assert_eq!(
+            db.record_baseline_batch(&[(p1.clone(), 1, 100, 10), (p2.clone(), 1, 101, 10)])
+                .unwrap(),
+            0
+        );
+        // p2 did not exist on disk -> moving inode 101 to p2_moved relinks the row.
+        let p2_moved = dir.path().join("b_moved.png");
+        assert_eq!(db.record_baseline_batch(&[(p2_moved.clone(), 1, 101, 10)]).unwrap(), 1);
+        assert!(db.by_path(&p2).unwrap().is_none());
+        assert!(db.by_path(&p2_moved).unwrap().is_some());
+        assert_eq!(db.counts().unwrap().0, 2);
+    }
+
+    #[test]
+    fn folder_hotness_weights_recent_opens_and_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("hot.sqlite")).unwrap();
+        let active_dir = dir.path().join("active");
+        let work_dir = dir.path().join("work");
+        let undone_dir = dir.path().join("undone");
+
+        let opened = active_dir.join("invoice.pdf");
+        db.add_feedback(
+            "search",
+            &serde_json::json!({"query": "請求書", "opened": opened, "skipped": []}),
+        )
+        .unwrap();
+
+        let h_from = work_dir.join("IMG_0001.jpg");
+        let h_to = work_dir.join("会議メモ.jpg");
+        db.add_history(1, "rename", &h_from, &h_to, None).unwrap();
+
+        let u_from = undone_dir.join("IMG_0002.jpg");
+        let u_to = undone_dir.join("取り消し.jpg");
+        let u_id = db.add_history(2, "rename", &u_from, &u_to, None).unwrap();
+        db.mark_undone(u_id).unwrap();
+
+        let hot = db.folder_hotness().unwrap();
+        let active_score = hot.get(&active_dir).copied().unwrap_or(0.0);
+        let work_score = hot.get(&work_dir).copied().unwrap_or(0.0);
+        assert!(active_score > 2.9 && active_score <= 3.01, "active={active_score}");
+        assert!(work_score > 1.4 && work_score <= 1.51, "work={work_score}");
+        assert!(active_score > work_score);
+        assert!(!hot.contains_key(&undone_dir));
     }
 }

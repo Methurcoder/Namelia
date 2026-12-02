@@ -16,6 +16,7 @@ pub mod ocr;
 pub mod platform;
 pub mod search;
 pub mod sft;
+pub mod update;
 pub mod video;
 #[cfg(feature = "gui")]
 pub mod gui;

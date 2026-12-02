@@ -165,6 +165,17 @@ fn stream_to_image(stream: &IRandomAccessStream) -> Result<image::DynamicImage> 
 /// Video frames through Media Foundation (no ffmpeg needed): evenly spread, more near the end
 /// (closing cards), with a blank-frame flag.
 pub fn sample_video(src: &Path, count: usize, max: u32, dir: &Path) -> Result<Vec<crate::video::Frame>> {
+    let anchors = [0.0, 0.30, 0.58, 0.72, 0.80, 0.90, 1.0];
+    let count = count.clamp(1, 16);
+    let positions: Vec<_> = (0..count).map(|i| {
+        let x = (i as f64 + 0.5) / count as f64 * (anchors.len() - 1) as f64;
+        let left = x.floor() as usize;
+        anchors[left] + x.fract() * (anchors[left + 1] - anchors[left])
+    }).collect();
+    sample_video_at(src, &positions, max, dir)
+}
+
+pub fn sample_video_at(src: &Path, positions: &[f64], max: u32, dir: &Path) -> Result<Vec<crate::video::Frame>> {
     let file = StorageFile::GetFileFromPathAsync(&winrt_path(src)?)?.join()?;
     let clip = MediaClip::CreateFromFileAsync(&file)?.join()?;
     let dur = clip.OriginalDuration()?.Duration; // 100 ns ticks
@@ -179,16 +190,9 @@ pub fn sample_video(src: &Path, count: usize, max: u32, dir: &Path) -> Result<Ve
     let (tw, th) = (((vw as f64 * s) as i32).max(2), ((vh as f64 * s) as i32).max(2));
     let comp = MediaComposition::new()?;
     comp.Clips()?.Append(&clip)?;
-    let anchors = [0.0, 0.30, 0.58, 0.72, 0.80, 0.90, 1.0];
-    let position = |f: f64| {
-        let i = f * (anchors.len() - 1) as f64;
-        let l = (i.floor() as usize).min(anchors.len() - 2);
-        anchors[l] + i.fract() * (anchors[l + 1] - anchors[l])
-    };
-    let count = count.clamp(1, 16);
     let mut out = Vec::new();
-    for i in 0..count {
-        let p = position((i as f64 + 0.5) / count as f64).min(0.98);
+    for (i, &p) in positions.iter().enumerate() {
+        let p = p.min(0.98);
         let t = TimeSpan { Duration: (dur as f64 * p) as i64 };
         let Ok(op) = comp.GetThumbnailAsync(t, tw, th, VideoFramePrecision::NearestFrame) else { continue };
         let Ok(stream) = op.join() else { continue };

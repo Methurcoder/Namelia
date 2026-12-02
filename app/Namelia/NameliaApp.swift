@@ -3,6 +3,12 @@ import AppKit
 import CoreServices
 import UserNotifications
 
+enum NameliaTheme {
+    static let accent = Color(red: 0.784, green: 0.063, blue: 0.180) // #C8102E Camellia Crimson
+    static let gold = Color(red: 0.855, green: 0.655, blue: 0.220)   // #DAA738 Warm Gold
+    static let ok = Color(red: 0.18, green: 0.68, blue: 0.42)
+}
+
 @main
 struct NameliaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
@@ -71,7 +77,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 final class AppState: ObservableObject {
     static let shared = AppState()
     @Published var paused = false
-    @Published var statusLine = "起動中…"
+    @Published var modelLabel = "d1-2B"
+    @Published var modelLoaded = false
+    @Published var searchModelLoaded = false
+    @Published var searchModelLoading = false
+    @Published var showSearchFolders = true
+    @Published var watchDirs: [String] = []
+    @Published var engineReady = false
+    @Published var statusLine = String(localized: "起動中…")
     private var timer: Timer?
     var menuBarIcon: String { paused ? "MenuBarIconPaused" : "MenuBarIcon" }
 
@@ -85,12 +98,21 @@ final class AppState: ObservableObject {
     func refresh() {
         Task {
             do {
-                let s = try await Engine.shared.json(DaemonStatus.self, ["ctl", "status"])
+                let s = try await Engine.shared.status()
                 paused = s.paused
-                let model = s.mode == "advanced" ? "d1-2B" : "d1-omni-600M"
-                statusLine = "\(s.paused ? "一時停止中" : "監視中") · \(model) · \(s.modelLoaded ? "モデル使用中" : "待機")"
+                modelLabel = s.mode == "advanced" ? "d1-2B" : "d1-omni-600M"
+                modelLoaded = s.modelLoaded
+                searchModelLoaded = s.searchModelLoaded ?? s.modelLoaded
+                searchModelLoading = s.searchModelLoading ?? false
+                showSearchFolders = s.showSearchFolders ?? true
+                watchDirs = s.watching ?? []
+                engineReady = true
+                let watching = s.paused ? String(localized: "一時停止中") : String(localized: "監視中")
+                let activity = s.modelLoaded ? String(localized: "モデル使用中") : String(localized: "待機")
+                statusLine = "\(watching) · \(modelLabel) · \(activity)"
             } catch {
-                statusLine = "エンジン起動中…"
+                engineReady = false
+                statusLine = String(localized: "エンジン起動中…")
             }
         }
     }
@@ -98,7 +120,7 @@ final class AppState: ObservableObject {
     func setPaused(_ v: Bool) {
         paused = v
         Task {
-            _ = try? await Engine.shared.run(["ctl", v ? "pause" : "resume"])
+            await Engine.shared.setPaused(v)
             refresh()
         }
     }
@@ -108,9 +130,9 @@ final class AppState: ObservableObject {
             do {
                 let out = try await Engine.shared.run(["restore", "--last", "1"])
                 let text = String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                Notifier.post("元に戻しました", text.isEmpty ? "元に戻す操作はありません" : (text.components(separatedBy: "/").last ?? text))
+                Notifier.post(String(localized: "元に戻しました"), text.isEmpty ? String(localized: "元に戻す操作はありません") : (text.components(separatedBy: "/").last ?? text))
             } catch {
-                Notifier.post("元に戻せませんでした", error.localizedDescription)
+                Notifier.post(String(localized: "元に戻せませんでした"), error.localizedDescription)
             }
         }
     }
@@ -131,9 +153,9 @@ struct MenuContent: View {
         Button("直前の変更を元に戻す") { state.undoLast() }
         Toggle("一時停止", isOn: Binding(get: { state.paused }, set: { state.setPaused($0) }))
         Divider()
-        Button("使い方…") { Windows.shared.showGuide() }
+        Button("ホーム・使い方…") { Windows.shared.showGuide() }
         Button("設定…") { Windows.shared.showSettings() }
-        .keyboardShortcut(",")
+            .keyboardShortcut(",")
         Button("Nameliaを終了") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
     }

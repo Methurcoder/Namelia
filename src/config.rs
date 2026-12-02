@@ -21,7 +21,7 @@ pub enum NameLang {
     En,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelSpec {
     /// `repo:quant` passed to `llama-server -hf` (downloaded once, then cached locally).
     pub hf: String,
@@ -35,7 +35,7 @@ pub struct ModelSpec {
     pub mmproj_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ModelConfig {
     /// llama.cpp server binary (needs >= v1.0.0 for `/v1/systemone`).
@@ -102,7 +102,7 @@ impl Default for ModelConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Config {
     /// Folders watched for new images / videos.
@@ -132,12 +132,17 @@ pub struct Config {
     /// Days to keep original files backed up before conversion.
     pub backup_keep_days: u32,
     /// Keep the raw OCR text in the local DB for lexical pre-filtering at search time.
-    /// (Summaries / embeddings are never stored: relevance is inferred at query time.)
     pub store_ocr_text: bool,
-    /// Candidates reranked by the model per search.
+    /// Candidate budget for the legacy d1 search.
     pub search_rerank_top: usize,
     /// Send thumbnails to the model during search (more accurate, slower).
     pub search_use_images: bool,
+    /// Keep a local semantic index alongside file-name and OCR matching.
+    pub search_semantic: bool,
+    /// Show registered search folders strip in the search UI.
+    pub show_search_folders: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_embedding_gguf: Option<PathBuf>,
     /// macOS notifications on rename / conversion failure.
     pub notify: bool,
     /// Record user corrections (restores, manual renames, opened search hits) as SFT data.
@@ -154,7 +159,7 @@ impl Default for Config {
             auto_rename: true,
             rename_only_generic_names: true,
             mode: Mode::Advanced,
-            naming_mode: Mode::Advanced,
+            naming_mode: Mode::Standard,
             name_language: NameLang::Auto,
             name_max_chars: 60,
             date_prefix: true,
@@ -166,6 +171,9 @@ impl Default for Config {
             store_ocr_text: true,
             search_rerank_top: 40,
             search_use_images: true,
+            search_semantic: true,
+            show_search_folders: true,
+            search_embedding_gguf: None,
             notify: true,
             collect_feedback: true,
             model: ModelConfig::default(),
@@ -219,6 +227,33 @@ impl Config {
         }
     }
 
+    /// The OCR-role adapter was trained against the official 450M title model.
+    pub fn title_adapter(&self) -> Option<PathBuf> {
+        if self.naming_mode != Mode::Standard
+            || !self.title_model().hf.starts_with("LiquidAI/LFM2.5-VL-450M-GGUF")
+        {
+            return None;
+        }
+        let name = "namelia-450m-ocr-role-lora.gguf";
+        let local = support_dir().join(name);
+        if local.is_file() {
+            return Some(local);
+        }
+        let bin = crate::platform::exe_dir()?;
+        let bundled = if cfg!(target_os = "macos") {
+            bin.parent()?.join("Resources").join(name)
+        } else {
+            bin.join(name)
+        };
+        bundled.is_file().then_some(bundled)
+    }
+
+    pub fn audio_title_model_available(&self) -> bool {
+        self.naming_mode == Mode::Advanced
+            || (self.model.title_advanced.gguf.as_ref().is_some_and(|p| p.is_file())
+                && self.model.title_advanced.mmproj.as_ref().is_some_and(|p| p.is_file()))
+    }
+
     pub fn japanese(&self) -> bool {
         match self.name_language {
             NameLang::Ja => true,
@@ -239,7 +274,7 @@ impl Config {
         for (i, part) in parts.iter().enumerate() {
             let tbl = cur.as_table_mut().context("not a table")?;
             if i == parts.len() - 1 {
-                if !tbl.contains_key(*part) && !matches!(*part, "gguf" | "mmproj" | "mmproj_url" | "threads") {
+                if !tbl.contains_key(*part) && !matches!(*part, "gguf" | "mmproj" | "mmproj_url" | "threads" | "search_embedding_gguf") {
                     bail!("unknown key: {key}");
                 }
                 tbl.insert(part.to_string(), val.clone());

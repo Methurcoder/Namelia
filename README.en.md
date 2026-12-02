@@ -3,7 +3,7 @@
 English | [日本語](README.md)
 
 A **fully local** resident app for macOS and Windows that names your images, videos, documents and recordings automatically and lets you find them in plain words.
-The engine is written in Rust. The UI is Swift on macOS (menu bar, settings, search, Finder integration, Spotlight) and Rust/egui on Windows (system tray, settings, search, Explorer integration).
+The engine is written in Rust. The UI is Swift on macOS (menu bar, settings, search, Finder integration) and Rust/egui on Windows (system tray, settings, search, Explorer integration).
 Names come from LiquidAI's generative models **LFM3-Omni-2B** (default) or **LFM2.5-VL-450M** (lightweight), which write a short title from a photo or from video frames. When Omni analyzes a video it also listens to the audio. PDF, Word, PowerPoint, Excel and audio files can be named too. Search uses **d1-2B** (default) or **d1-omni-600M** (lightweight).
 
 ## macOS (Apple silicon, macOS 15 or later)
@@ -23,7 +23,7 @@ If the Visual C++ runtime (x64) needed by the bundled inference engine is missin
 - A CPU build of llama.cpp is bundled. It runs on **RAM only**, without a GPU (about 2 GB while d1-2B is in use), so it works as-is on machines with 4 GB of VRAM. To use a GPU, set the absolute path of a CUDA / Vulkan `llama-server.exe` under Settings › Models and turn GPU on.
 - OCR uses Windows.Media.Ocr and video frames Windows Media Foundation. With FFmpeg installed, Omni can also analyze video audio, and videos can be converted between formats.
 - On first launch, Namelia registers the Explorer right-click items 「Nameliaで名前を付ける…」 (name with Namelia) and 「Nameliaで元の名前に戻す」 (restore the original name) and `namelia://` (HKCU only; no administrator rights needed).
-- Ctrl + Alt + N opens search (in place of Spotlight).
+- Ctrl + Alt + N opens search.
 - By default it watches Desktop, Downloads, Pictures\Screenshots and Videos\Screen Recordings.
 - `namelia-cli.exe` is the command-line version. NTFS is case-insensitive, so it is named differently from `Namelia.exe`.
 
@@ -38,7 +38,9 @@ scripts/package-macos.sh --preview              # dist/Namelia-macOS-Preview.zip
 scripts/update-distribution.sh 1.0.0            # fill the Homebrew cask / winget manifests from dist/
 ```
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`, which tests and builds on Windows (MSVC) and macOS and attaches the Windows zip and the Mac preview zip to a draft release. The public Mac build is made with the steps below.
+The official Windows ZIP and macOS preview include **Check for Updates** in Settings. Choosing the update and restart button reuses bundled files that are already up to date. Namelia verifies and downloads the full release when a delta cannot be applied. On Windows, keep the extracted `Namelia-Windows-x64` folder intact. For package manager installs, use the original package manager to update.
+
+Run the `release` workflow manually against the release tag to attach the Windows ZIP, Mac preview ZIP, and `Namelia-update.json` to a draft release. It also attaches a delta ZIP when the previous published ZIP is available and the delta saves bandwidth. For locally built releases, run `python3 scripts/package-update.py --help` and attach the generated update assets alongside the ZIPs. Use the same version in the Git tag, `Cargo.toml`, and Xcode's `MARKETING_VERSION`.
 
 During development, set `NAMELIA_HOME` to keep settings and the database in a separate folder. Otherwise watching starts with the settings you actually use.
 
@@ -72,20 +74,19 @@ This signs the bundled llama.cpp libraries, the Rust engine and the app, staples
 | Tidy a folder | Lists the machine-named files in a folder with the names AI suggests, and renames only the ones you check (nothing changes until then) |
 | Change history | Every rename and conversion Namelia made; undo with one click or show in Finder |
 | Settings window | Watched folders, automatic naming, name language and format (templates such as `{date}_{name}` and the word separator), naming and search models, format conversion (on by default; originals are backed up), search, training data, open at login |
-| Right-click in Finder | 「Nameliaで名前を付ける…」 (pick an AI suggestion or type your own), 「Nameliaで元の名前に戻す」 (restore the original name) |
-| Spotlight | Choose the 「Nameliaで検索」 (search with Namelia) action and type what you are looking for |
-| Shortcuts.app / Siri | 「Nameliaで検索」 (search), 「Nameliaで名前を付ける」 (name files) |
+| Right-click in Finder | **Rename with Namelia…** (pick a suggestion or type your own), **Restore Original Name with Namelia** |
+| Shortcuts.app | **Rename with Namelia** (name files) |
 | URL | `namelia://search?q=beach photo`, `namelia://rename?path=/path/to/file`, `namelia://settings` (handy for Raycast / Alfred keywords) |
 
 In search you can filter by folder (including subfolders) and by kind (images, videos, documents, audio). Results can be sorted by relevance or by name (ascending / descending).
 
 If the items do not appear in Finder's right-click menu, turn on Namelia's entries under System Settings → Keyboard → Keyboard Shortcuts → Services → Files and Folders.
 
-> The app UI is currently in Japanese. Names can be generated in English (Settings › 命名 › 名前の言語), and search understands both languages.
+The macOS app follows your preferred language for its Japanese and English interface. Change the language of generated names in **Settings → Naming → Filename language**. Search accepts both Japanese and English.
 
 ## Command line
 
-「ターミナル用コマンド（namelia）をインストール」 (install terminal command) in Settings › General creates `~/.local/bin/namelia`.
+**Install the namelia command** in **Settings → General** creates `~/.local/bin/namelia`.
 
 | Command | What it does |
 |---|---|
@@ -106,11 +107,9 @@ If the items do not appear in Finder's right-click menu, turn on Namelia's entri
 1. **Images, videos, documents, audio**: photos use the image itself; videos use a representative frame and a closing frame. OCR text and any audio Omni can hear are passed along as supporting evidence. PDFs use the first-page image and text, Word / PowerPoint / Excel their body text, and audio its embedded title or, if there is none, what is said in the recording. Files whose names other programs depend on — JSON, JSONL, CSV, config files, code — are never renamed.
 2. **Naming**: the naming model writes a short title. Recognized chat screenshots and product title cards also have dedicated rules.
 3. **Manual review**: if no title can be generated, Namelia shows reference candidates from d1 and OCR and holds off on renaming that file automatically.
-4. **Search**: inference runs at query time. No summaries or embeddings are ever stored.
-   1. Candidates are narrowed lexically by file name and OCR text (bi-grams for Japanese).
-   2. A choice runs over all candidates once in forward and once in reverse order to cancel position bias.
-   3. Each file gets a yes/no judgment.
-   4. 2 and 3 are combined into the final score.
+4. **Search** combines literal filename/OCR matching with multilingual E5 similarity. For ambiguous queries, d1 checks up to five leading candidates.
+   - Semantic search stores vectors derived from file names, generated name suggestions, and optionally saved OCR in the local SQLite database. The model downloads on first use (about 130 MB). The first search indexes part of the library. While the app is running, the rest is indexed in the background and may be missing from results until indexing completes.
+   - Turning off semantic search in Settings restores the legacy d1 search. Existing vectors stay on the device.
 5. **Avoiding collisions and duplicates**:
    - On a name collision, `_2` etc. is appended. Overwriting cannot happen thanks to `renamex_np(RENAME_EXCL)`.
    - Files with identical content (same blake3 hash) reuse the earlier judgment (0 s of inference).

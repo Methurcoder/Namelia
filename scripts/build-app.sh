@@ -8,6 +8,11 @@ APP=target/xcode/Build/Products/Release/Namelia.app
 cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
 cp packaging/THIRD_PARTY_NOTICES.txt "$APP/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 
+# Bundle the trained OCR-role adapter and its license on every build.
+ADAPTER="${NAMELIA_450M_OCR_ADAPTER:-packaging/models/namelia-450m-ocr-role-lora.gguf}"
+cp "$ADAPTER" "$APP/Contents/Resources/namelia-450m-ocr-role-lora.gguf"
+cp packaging/models/LFM-OPEN-LICENSE.txt "$APP/Contents/Resources/LFM-OPEN-LICENSE.txt"
+
 # Bundle llama.cpp's server (Metal build) so nothing has to be installed with Homebrew.
 # The engine looks for Contents/MacOS/llama/llama-server first.
 LLAMA_TAG="${LLAMA_TAG:-b12844}"   # same release as the Windows zip
@@ -28,6 +33,8 @@ if [ "${NAMELIA_BUNDLE_LLAMA:-1}" = 1 ]; then
   find "$dest" -name 'libllama-*-impl.dylib' ! -name 'libllama-server-impl.dylib' -delete
   find "$dest" -type f \( -name '*.dylib' -o -name llama-server \) -exec codesign --force --sign - {} \;
 fi
+scripts/bundle-ocr-macos.sh "$APP"
+
 # Xcode may skip re-signing when only the embedded engine changed: seal the bundle again.
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
