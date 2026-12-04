@@ -23,5 +23,5 @@
 - **macOS の Spotlight 連携**: アドホック署名での配布を続けるため、Spotlight の「Nameliaで検索」アクションを廃止しました。メニューバーの「検索…」から自然文検索を使えます。
 
 ## 必要なもの
-- 初回利用時にモデルを Hugging Face から取得します（命名の LFM3-Omni-2B は約 1.4 GB、検索の d1-2B は約 1.3 GB）。以降はオフラインで動きます。モデルのライセンス: LFM Open License v1.0
+- 初回利用時にモデルを Hugging Face から取得します。既定では、命名の LFM2.5-VL-450M が約 330 MB、検索の d1-omni-600M が約 670 MB、意味検索の multilingual-e5-small が約 130 MB（合計 約 1.1 GB）です。設定の「モデル」で命名を LFM3-Omni-2B（約 1.4 GB）、検索を d1-2B（約 1.3 GB）に切り替えると、そのモデルを追加で取得します。以降はオフラインで動きます。モデルのライセンス: LiquidAI のモデルは LFM Open License v1.0、multilingual-e5-small は MIT
 - FFmpeg は任意です（WebM など一部の形式の解析と動画の形式変換が増えます）
