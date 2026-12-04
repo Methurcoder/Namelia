@@ -1,13 +1,13 @@
-//! Desktop window (Home / Search / Rename / History / Settings) and tray menu.
+//! Home and rename window, separate search/settings/history windows, and tray menu.
 //! Visual hierarchy and interaction model align with the macOS SwiftUI app.
 use super::{action_from_json, icon_rgba, japanese_font, Action};
-use crate::config::{Config, Mode, NameLang};
+use crate::config::{Config, Mode, NameLang, SearchMemory, SearchModelSetup};
 use crate::core::Core;
 use crate::media::Kind;
-use crate::search::{Hit, SearchMedia, SearchScope, SearchUpdate};
+use crate::search::{configured_other_extensions_apply, suggested_search_expansion, Hit, SearchMedia, SearchScope, SearchUpdate};
 use eframe::egui;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -19,16 +19,43 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Guide,
-    Search,
     Rename,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ToolWindow {
+    Search,
     History,
     Settings,
 }
 
+impl ToolWindow {
+    const ALL: [Self; 3] = [Self::Search, Self::History, Self::Settings];
+
+    fn builder(self, icon: &Arc<egui::IconData>) -> egui::ViewportBuilder {
+        let (title, size, minimum) = match self {
+            Self::Search => ("Namelia 検索", [880.0, 620.0], [640.0, 420.0]),
+            Self::History => ("変更の履歴", [740.0, 540.0], [560.0, 380.0]),
+            Self::Settings => ("Namelia 設定", [790.0, 580.0], [690.0, 440.0]),
+        };
+        egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size(size)
+            .with_min_inner_size(minimum)
+            .with_icon(icon.clone())
+    }
+}
+
+fn starts_with_home(action: &Action) -> bool {
+    !matches!(action, Action::Background | Action::Search(_) | Action::Settings)
+}
+
 enum Msg {
     Do(Action),
+    RenameApplied(Arc<RenameSession>),
     Tidy,
     History,
+    HistoryChanged,
     Show,
     Undo,
     TogglePause,
@@ -36,22 +63,38 @@ enum Msg {
 }
 
 pub fn run(core: Arc<Core>, first: Action) -> anyhow::Result<()> {
-    let visible = first != Action::Background;
-    let icon = egui::IconData { rgba: icon_rgba(64), width: 64, height: 64 };
+    let visible = starts_with_home(&first);
+    let icon = Arc::new(egui::IconData { rgba: icon_rgba(64), width: 64, height: 64 });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Namelia")
             .with_inner_size([880.0, 620.0])
             .with_min_inner_size([640.0, 460.0])
             .with_visible(visible)
-            .with_icon(Arc::new(icon)),
+            .with_icon(icon.clone()),
         ..Default::default()
     };
     let (tx, rx) = channel();
+    let repaint = Arc::new(Mutex::new(None::<egui::Context>));
+    let (ipc_tx, ipc_repaint) = (tx.clone(), repaint.clone());
+    core.set_ui_sink(Box::new(move |request| {
+        let _ = ipc_tx.send(Msg::Do(action_from_json(&request)));
+        if let Some(ctx) = ipc_repaint.lock().unwrap().as_ref() {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }));
+    crate::daemon::spawn_background(core.clone())?;
+    #[cfg(windows)]
+    if crate::platform::missing_bundled_vc_runtime(&crate::model::llama_server_path(&core.cfg_snapshot())) {
+        super::offer_vc_runtime_download();
+    }
     eframe::run_native(
         "Namelia",
         options,
-        Box::new(move |cc| Ok(Box::new(NameliaApp::new(cc, core, tx, rx, first)))),
+        Box::new(move |cc| {
+            *repaint.lock().unwrap() = Some(cc.egui_ctx.clone());
+            Ok(Box::new(NameliaApp::new(cc, core, tx, rx, first, icon)))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -284,9 +327,21 @@ fn toggle_row(ui: &mut egui::Ui, value: &mut bool, label: &str) -> bool {
 
 type Pixels = Option<(u32, u32, Vec<u8>)>;
 
+const THUMB_TEXTURE_BUDGET: usize = 32 * 1024 * 1024;
+const THUMB_CACHE_ENTRIES: usize = 400;
+const THUMB_PENDING_LIMIT: usize = 48;
+
+struct ThumbTexture {
+    handle: Option<egui::TextureHandle>,
+    bytes: usize,
+    last_used: u64,
+}
+
 struct Thumbs {
-    tex: HashMap<PathBuf, Option<egui::TextureHandle>>,
-    order: std::collections::VecDeque<PathBuf>,
+    tex: HashMap<PathBuf, ThumbTexture>,
+    texture_bytes: usize,
+    clock: u64,
+    pending: HashSet<PathBuf>,
     queue: Sender<PathBuf>,
     done: Arc<Mutex<Vec<(PathBuf, Pixels)>>>,
 }
@@ -302,37 +357,91 @@ impl Thumbs {
                 let Ok(path) = rx.lock().unwrap().recv() else { break };
                 let px = make_thumb(&path);
                 done.lock().unwrap().push((path, px));
-                ctx.request_repaint();
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
             });
         }
-        Thumbs { tex: HashMap::new(), order: std::collections::VecDeque::new(), queue, done }
+        Self {
+            tex: HashMap::new(),
+            texture_bytes: 0,
+            clock: 0,
+            pending: HashSet::new(),
+            queue,
+            done,
+        }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        for (path, px) in self.done.lock().unwrap().drain(..) {
-            let t = px.map(|(w, h, rgba)| {
+        let completed = std::mem::take(&mut *self.done.lock().unwrap());
+        for (path, pixels) in completed {
+            if !self.pending.remove(&path) {
+                continue;
+            }
+            let pixels = pixels.filter(|(_, _, rgba)| rgba.len() <= THUMB_TEXTURE_BUDGET);
+            let bytes = pixels.as_ref().map_or(0, |(_, _, rgba)| rgba.len());
+            while self.texture_bytes + bytes > THUMB_TEXTURE_BUDGET
+                || self.tex.len() >= THUMB_CACHE_ENTRIES
+            {
+                let oldest = self.tex.iter().min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(path, _)| path.clone()).unwrap();
+                self.texture_bytes -= self.tex.remove(&oldest).unwrap().bytes;
+            }
+            let handle = pixels.map(|(w, h, rgba)| {
                 let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                 ctx.load_texture(path.display().to_string(), img, egui::TextureOptions::LINEAR)
             });
-            self.tex.insert(path, t);
-        }
-        while self.tex.len() > 400 {
-            if let Some(old) = self.order.pop_front() {
-                self.tex.remove(&old);
-            } else {
-                break;
-            }
+            self.clock += 1;
+            self.tex.insert(path, ThumbTexture { handle, bytes, last_used: self.clock });
+            self.texture_bytes += bytes;
         }
     }
 
     fn get(&mut self, path: &Path) -> Option<&egui::TextureHandle> {
-        if !self.tex.contains_key(path) {
-            self.tex.insert(path.to_path_buf(), None);
-            self.order.push_back(path.to_path_buf());
-            let _ = self.queue.send(path.to_path_buf());
-            return None;
+        if let Some(entry) = self.tex.get_mut(path) {
+            self.clock += 1;
+            entry.last_used = self.clock;
+            return entry.handle.as_ref();
         }
-        self.tex.get(path).and_then(|t| t.as_ref())
+        if self.pending.len() < THUMB_PENDING_LIMIT && !self.pending.contains(path)
+            && self.queue.send(path.to_path_buf()).is_ok()
+        {
+            self.pending.insert(path.to_path_buf());
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod thumb_tests {
+    use super::*;
+
+    #[test]
+    fn thumbnail_budget_tracks_recent_access_and_bounds_requests() {
+        let ctx = egui::Context::default();
+        let (queue, receiver) = channel();
+        let mut thumbs = Thumbs {
+            tex: HashMap::new(),
+            texture_bytes: 0,
+            clock: 0,
+            pending: HashSet::new(),
+            queue,
+            done: Default::default(),
+        };
+        for i in 0..160 {
+            let path = PathBuf::from(format!("thumbnail-{i}"));
+            assert!(thumbs.get(&path).is_none());
+            let requested = receiver.try_recv().unwrap();
+            thumbs.done.lock().unwrap().push((requested, Some((240, 240, vec![255; 240 * 240 * 4]))));
+            thumbs.poll(&ctx);
+            drop(ctx.tex_manager().write().take_delta());
+            assert!(thumbs.texture_bytes <= THUMB_TEXTURE_BUDGET);
+            assert!(thumbs.get(Path::new("thumbnail-0")).is_some());
+        }
+        assert!(thumbs.tex.contains_key(Path::new("thumbnail-0")));
+        assert!(!thumbs.tex.contains_key(Path::new("thumbnail-1")));
+        for i in 0..(THUMB_PENDING_LIMIT + 10) {
+            assert!(thumbs.get(Path::new(&format!("pending-{i}"))).is_none());
+        }
+        assert_eq!(receiver.try_iter().count(), THUMB_PENDING_LIMIT);
     }
 }
 
@@ -383,14 +492,25 @@ fn draw_folder_thumb(ui: &mut egui::Ui, size: f32) -> egui::Response {
     let gold = Color32::from_rgb(200, 152, 62);
     ui.painter().rect_filled(rect, 7.0, gold.gamma_multiply(0.16));
     ui.painter().rect_stroke(rect, 7.0, Stroke::new(1.0, gold.gamma_multiply(0.35)), egui::StrokeKind::Inside);
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "📁",
-        egui::FontId::proportional((size * 0.42).clamp(14.0, 42.0)),
-        gold,
-    );
+    paint_folder(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(size * 0.45)), gold);
     resp
+}
+
+fn paint_folder(ui: &egui::Ui, rect: egui::Rect, color: Color32) {
+    let point = |x, y| egui::pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height());
+    ui.painter().add(egui::Shape::closed_line(
+        vec![point(0.05, 0.18), point(0.38, 0.18), point(0.48, 0.31),
+            point(0.95, 0.31), point(0.95, 0.83), point(0.05, 0.83)],
+        Stroke::new((rect.width() / 13.0).clamp(1.1, 2.4), color),
+    ));
+}
+
+fn search_icon(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(17.0), egui::Sense::hover());
+    let center = rect.left_top() + Vec2::new(6.6, 6.6);
+    let stroke = Stroke::new(1.5, color);
+    ui.painter().circle_stroke(center, 4.5, stroke);
+    ui.painter().line_segment([center + Vec2::splat(3.2), rect.right_bottom() - Vec2::splat(1.4)], stroke);
 }
 
 fn kind_from_str(s: &str) -> Kind {
@@ -405,6 +525,9 @@ fn kind_from_str(s: &str) -> Kind {
 
 fn thumb_clickable(ui: &mut egui::Ui, thumbs: &mut Thumbs, path: &Path, size: f32, hint_kind: Option<Kind>) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
     match thumbs.get(path) {
         Some(t) => {
             let ts = t.size_vec2();
@@ -443,14 +566,34 @@ enum SearchMsg {
     Done(Result<Vec<Hit>, String>),
 }
 
+#[derive(Default)]
+struct SearchExpansion {
+    include_files: bool,
+    include_other_extensions: bool,
+}
+
+impl SearchExpansion {
+    fn label(&self) -> Option<&'static str> {
+        match (self.include_files, self.include_other_extensions) {
+            (true, true) => Some("ファイルとその他の拡張子も含めて検索"),
+            (true, false) => Some("ファイルも含めて検索"),
+            (false, true) => Some("その他の拡張子も含めて検索"),
+            (false, false) => None,
+        }
+    }
+}
+
 struct SearchState {
     query: String,
     folder: Option<PathBuf>,
     media: Option<SearchMedia>,
     include_folders: bool,
+    expansion: SearchExpansion,
+    expanded_query: String,
     order: Order,
     hits: Vec<Hit>,
     sorted_hits: Vec<Hit>,
+    visible_limit: usize,
     selected: Option<usize>,
     submitted: String,
     busy: bool,
@@ -461,9 +604,35 @@ struct SearchState {
     tx: Sender<(u64, SearchMsg)>,
     rx: Receiver<(u64, SearchMsg)>,
     focus: bool,
+    preview_path: Option<PathBuf>,
 }
 
 impl SearchState {
+    const PAGE_SIZE: usize = 10;
+
+    fn visible_hits(&self) -> &[Hit] {
+        &self.sorted_hits[..self.visible_limit.min(self.sorted_hits.len())]
+    }
+
+    fn reset_expansion_for_new_query(&mut self) {
+        if self.query.trim() != self.expanded_query {
+            self.expansion = SearchExpansion::default();
+            self.expanded_query.clear();
+        }
+    }
+
+    fn expansion_suggestion(&self, always_include_other_extensions: bool) -> SearchExpansion {
+        let query = self.query.trim();
+        let (files, other_extensions) = suggested_search_expansion(query, self.media);
+        let include_files = files && !self.expansion.include_files;
+        let included_by_setting = always_include_other_extensions
+            && configured_other_extensions_apply(query, self.media, self.expansion.include_files || include_files);
+        SearchExpansion {
+            include_files,
+            include_other_extensions: other_extensions && !self.expansion.include_other_extensions && !included_by_setting,
+        }
+    }
+
     fn rebuild_sorted(&mut self) {
         let prev_path = self.selected.and_then(|idx| self.sorted_hits.get(idx)).map(|h| h.path.clone());
         let mut out = self.hits.clone();
@@ -477,7 +646,7 @@ impl SearchState {
         }
         self.sorted_hits = out;
         self.selected = prev_path
-            .and_then(|p| self.sorted_hits.iter().position(|h| h.path == p))
+            .and_then(|p| self.visible_hits().iter().position(|h| h.path == p))
             .or_else(|| if self.sorted_hits.is_empty() { None } else { Some(0) });
     }
 }
@@ -504,6 +673,143 @@ impl RenameItem {
             self.options.get(self.choice).cloned().unwrap_or_default()
         }
     }
+
+    fn ready_name(&self) -> Option<String> {
+        if self.result.is_some() || self.loading || !self.include {
+            return None;
+        }
+        let name = self.selected_name();
+        (!name.is_empty()).then_some(name)
+    }
+}
+
+#[derive(Default)]
+struct RenameSession {
+    items: Mutex<Vec<RenameItem>>,
+    cancelled: AtomicBool,
+}
+
+impl RenameSession {
+    fn jobs(&self) -> Vec<(usize, PathBuf, String)> {
+        self.items.lock().unwrap().iter().enumerate().filter_map(|(index, item)| {
+            item.ready_name().map(|name| (index, item.path.clone(), name))
+        }).collect()
+    }
+
+    fn apply(&self, jobs: Vec<(usize, PathBuf, String)>, mut rename: impl FnMut(&Path, &str) -> anyhow::Result<PathBuf>) {
+        for (index, path, name) in jobs {
+            if self.cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            let result = rename(&path, &name);
+            let mut items = self.items.lock().unwrap();
+            if let Some(item) = items.get_mut(index).filter(|item| item.path == path) {
+                match result {
+                    Ok(path) => {
+                        item.result = Some(crate::fsutil::name_of(&path));
+                        item.error = None;
+                    }
+                    Err(err) => item.error = Some(format!("{err:#}")),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    fn item(path: &str, custom: &str) -> RenameItem {
+        RenameItem {
+            path: path.into(),
+            options: vec![],
+            choice: 0,
+            custom: custom.into(),
+            loading: false,
+            error: None,
+            result: None,
+            include: true,
+            expanded: false,
+        }
+    }
+
+    #[test]
+    fn cancelled_apply_cannot_write_to_replacement_or_start_remaining_jobs() {
+        let previous = RenameSession::default();
+        previous.items.lock().unwrap().extend([item("same.png", "before"), item("other.png", "other")]);
+
+        let replacement = RenameSession::default();
+        replacement.items.lock().unwrap().push(item("same.png", "after"));
+        let (started, wait_for_start) = channel();
+        let (resume, wait_to_resume) = channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                previous.apply(previous.jobs(), move |path, _| {
+                    assert_eq!(path, Path::new("same.png"));
+                    started.send(()).unwrap();
+                    wait_to_resume.recv().unwrap();
+                    Ok("done.png".into())
+                });
+            });
+            wait_for_start.recv().unwrap();
+            previous.cancelled.store(true, Ordering::Release);
+            resume.send(()).unwrap();
+        });
+
+        assert_eq!(previous.items.lock().unwrap()[0].result.as_deref(), Some("done.png"));
+        let items = replacement.items.lock().unwrap();
+        assert_eq!(items[0].custom, "after");
+        assert!(items[0].result.is_none());
+    }
+
+    #[test]
+    fn apply_uses_only_ready_rows_and_success_clears_prior_errors() {
+        let skipped = RenameItem { include: false, ..item("unchecked.png", "skip") };
+        let loading = RenameItem { loading: true, ..item("loading.png", "skip") };
+        let warned = RenameItem { error: Some("proposal warning".into()), ..item("warning.png", "rename") };
+        let session = RenameSession::default();
+        session.items.lock().unwrap().extend([skipped, item("blank.png", "  "), loading, warned]);
+        let jobs = session.jobs();
+        assert_eq!(jobs, [(3, PathBuf::from("warning.png"), "rename".into())]);
+        session.apply(jobs, |path, _| {
+            assert_eq!(path, Path::new("warning.png"));
+            Ok("done.png".into())
+        });
+        let items = session.items.lock().unwrap();
+        assert_eq!(items[3].result.as_deref(), Some("done.png"));
+        assert!(items[3].error.is_none());
+        assert!(items[..3].iter().all(|item| item.result.is_none()));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HistoryProblem {
+    Missing,
+    Changed,
+    Permission,
+    Unknown,
+}
+
+impl HistoryProblem {
+    fn for_error(error: &std::io::Error) -> Self {
+        use std::io::ErrorKind;
+        match error.kind() {
+            ErrorKind::NotFound => Self::Missing,
+            ErrorKind::InvalidData => Self::Changed,
+            ErrorKind::PermissionDenied => Self::Permission,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Missing => "記録した場所にファイルがありません",
+            Self::Changed => "記録したファイルと一致しません",
+            Self::Permission => "ファイルへのアクセスが拒否されました",
+            Self::Unknown => "ファイルの状態を確認できません",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -516,7 +822,8 @@ struct HistoryItem {
     is_convert: bool,
     dir: String,
     current_path: PathBuf,
-    exists: bool,
+    problem: Option<HistoryProblem>,
+    can_locate: bool,
     undone: bool,
     search_haystack: String,
 }
@@ -530,12 +837,21 @@ struct SettingsState {
     warming: Arc<Mutex<Option<String>>>,
 }
 
+struct SearchSetupState {
+    recommendation: SearchModelSetup,
+    selection: Mode,
+    error: Option<String>,
+}
+
 pub struct NameliaApp {
     core: Arc<Core>,
     page: Page,
     rx: Receiver<Msg>,
     tx: Sender<Msg>,
     visible: bool,
+    tool_windows: HashSet<ToolWindow>,
+    focus_tool: Option<ToolWindow>,
+    window_icon: Arc<egui::IconData>,
     quitting: bool,
     status_paused: bool,
     status_mode: Mode,
@@ -547,8 +863,9 @@ pub struct NameliaApp {
     app_icon: egui::TextureHandle,
     thumbs: Thumbs,
     search: SearchState,
-    rename: Arc<Mutex<Vec<RenameItem>>>,
+    rename: Arc<RenameSession>,
     renaming: bool,
+    rename_hide_at: Option<Instant>,
     rename_selectable: bool,
     rename_title: Option<String>,
     rename_applied: usize,
@@ -560,6 +877,7 @@ pub struct NameliaApp {
     history_note: Option<String>,
     guide_show_tips: bool,
     settings: SettingsState,
+    search_setup: Option<SearchSetupState>,
     #[cfg(windows)]
     updates: super::update::UpdateSettings,
     _tray: Option<TrayIcon>,
@@ -570,7 +888,14 @@ pub struct NameliaApp {
 }
 
 impl NameliaApp {
-    fn new(cc: &eframe::CreationContext<'_>, core: Arc<Core>, tx: Sender<Msg>, rx: Receiver<Msg>, first: Action) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        core: Arc<Core>,
+        tx: Sender<Msg>,
+        rx: Receiver<Msg>,
+        first: Action,
+        window_icon: Arc<egui::IconData>,
+    ) -> Self {
         let ctx = cc.egui_ctx.clone();
         if let Some(bytes) = japanese_font() {
             let mut fonts = egui::FontDefinitions::default();
@@ -584,15 +909,6 @@ impl NameliaApp {
 
         let icon_img = egui::ColorImage::from_rgba_unmultiplied([64, 64], &icon_rgba(64));
         let app_icon = ctx.load_texture("namelia-app-icon", icon_img, egui::TextureOptions::LINEAR);
-
-        {
-            let (tx, ctx) = (tx.clone(), ctx.clone());
-            let tx = Mutex::new(tx);
-            core.set_ui_sink(Box::new(move |v| {
-                let _ = tx.lock().unwrap().send(Msg::Do(action_from_json(&v)));
-                ctx.request_repaint();
-            }));
-        }
 
         let status_item = MenuItem::with_id("status", "Namelia", false, None);
         let pause_item = CheckMenuItem::with_id("pause", "一時停止", true, false, None);
@@ -629,7 +945,7 @@ impl NameliaApp {
                     _ => return,
                 };
                 let _ = tx.lock().unwrap().send(msg);
-                ctx.request_repaint();
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
             }));
         }
         {
@@ -637,7 +953,7 @@ impl NameliaApp {
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
                 if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
                     let _ = tx.lock().unwrap().send(Msg::Show);
-                    ctx.request_repaint();
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
                 }
             }));
         }
@@ -658,7 +974,7 @@ impl NameliaApp {
             global_hotkey::GlobalHotKeyEvent::set_event_handler(Some(move |e: global_hotkey::GlobalHotKeyEvent| {
                 if e.state == global_hotkey::HotKeyState::Pressed {
                     let _ = tx.lock().unwrap().send(Msg::Do(Action::Search(None)));
-                    ctx.request_repaint();
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
                 }
             }));
             Some(m)
@@ -670,7 +986,10 @@ impl NameliaApp {
             page: Page::Guide,
             rx,
             tx,
-            visible: first != Action::Background,
+            visible: starts_with_home(&first),
+            tool_windows: HashSet::new(),
+            focus_tool: None,
+            window_icon,
             quitting: false,
             status_paused: false,
             status_mode: cfg.mode,
@@ -686,9 +1005,12 @@ impl NameliaApp {
                 folder: None,
                 media: None,
                 include_folders: false,
+                expansion: SearchExpansion::default(),
+                expanded_query: String::new(),
                 order: Order::Relevance,
                 hits: vec![],
                 sorted_hits: vec![],
+                visible_limit: SearchState::PAGE_SIZE,
                 selected: None,
                 submitted: String::new(),
                 busy: false,
@@ -699,9 +1021,11 @@ impl NameliaApp {
                 tx: search_tx,
                 rx: search_rx,
                 focus: true,
+                preview_path: None,
             },
-            rename: Arc::new(Mutex::new(vec![])),
+            rename: Arc::new(RenameSession::default()),
             renaming: false,
+            rename_hide_at: None,
             rename_selectable: false,
             rename_title: None,
             rename_applied: 0,
@@ -720,13 +1044,14 @@ impl NameliaApp {
                 tab: 0,
                 warming: Arc::new(Mutex::new(None)),
             },
+            search_setup: None,
             #[cfg(windows)]
             updates: super::update::UpdateSettings::default(),
             _tray: tray,
             status_item,
             pause_item,
             _hotkeys: hotkeys,
-            start_hidden: first == Action::Background,
+            start_hidden: !starts_with_home(&first),
             core,
         };
         app.reload_recent_history();
@@ -735,10 +1060,18 @@ impl NameliaApp {
     }
 
     fn show(&mut self, ctx: &egui::Context) {
+        if self.page == Page::Guide && self.search_setup.is_none() {
+            self.search_setup = self.core.cfg_snapshot().search_setup().map(|recommendation| SearchSetupState {
+                selection: recommendation.suggested,
+                recommendation,
+                error: None,
+            });
+        }
         self.visible = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.focus_tool = None;
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
     }
 
     fn handle(&mut self, ctx: &egui::Context, action: Action) {
@@ -749,16 +1082,17 @@ impl NameliaApp {
                 self.page = Page::Guide;
             }
             Action::Settings => {
-                self.reload_settings();
-                self.page = Page::Settings;
+                self.open_settings(ctx, false);
+                return;
             }
             Action::Search(q) => {
-                self.page = Page::Search;
+                self.open_tool(ctx, ToolWindow::Search);
                 self.search.focus = true;
                 if let Some(q) = q.filter(|q| !q.trim().is_empty()) {
                     self.search.query = q;
                     self.start_search(ctx);
                 }
+                return;
             }
             Action::Rename(paths) => {
                 let paths = if paths.is_empty() { pick_media_files() } else { paths };
@@ -768,7 +1102,7 @@ impl NameliaApp {
                 self.start_rename(ctx, paths);
             }
             Action::Restore(paths) => {
-                let core = self.core.clone();
+                let (core, tx, ctx) = (self.core.clone(), self.tx.clone(), ctx.clone());
                 std::thread::spawn(move || {
                     let (mut ok, mut bad) = (vec![], vec![]);
                     for p in paths {
@@ -779,6 +1113,8 @@ impl NameliaApp {
                     }
                     if !ok.is_empty() {
                         crate::platform::notify("元の名前に戻しました", &ok.join("\n"));
+                        let _ = tx.send(Msg::HistoryChanged);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
                     }
                     if !bad.is_empty() {
                         crate::platform::notify("戻せませんでした", &bad.join("\n"));
@@ -790,13 +1126,25 @@ impl NameliaApp {
         self.show(ctx);
     }
 
-    fn reload_settings(&mut self) {
-        let cfg = self.core.cfg();
-        self.watch_dirs = cfg.watch_dirs.clone();
-        self.show_search_folders = cfg.show_search_folders;
-        self.settings.saved_cfg = cfg.clone();
-        self.settings.cfg = cfg;
-        self.settings.changed_at = None;
+    fn open_tool(&mut self, ctx: &egui::Context, tool: ToolWindow) {
+        self.tool_windows.insert(tool);
+        self.focus_tool = Some(tool);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    fn open_settings(&mut self, ctx: &egui::Context, general: bool) {
+        if !self.tool_windows.contains(&ToolWindow::Settings) {
+            let cfg = self.core.cfg();
+            self.watch_dirs = cfg.watch_dirs.clone();
+            self.show_search_folders = cfg.show_search_folders;
+            self.settings.saved_cfg = cfg.clone();
+            self.settings.cfg = cfg;
+            self.settings.changed_at = None;
+        }
+        if general {
+            self.settings.tab = 0;
+        }
+        self.open_tool(ctx, ToolWindow::Settings);
     }
 
     fn build_history_items(&self, limit: usize, include_undone: bool) -> Vec<HistoryItem> {
@@ -812,8 +1160,11 @@ impl NameliaApp {
                 let is_convert = h.action == "convert";
                 let kind_label = if is_convert { "形式変換" } else { "名前変更" };
                 let dir = parent_display(&h.to_path);
-                let current_path = db.by_id(h.file_id).ok().flatten().map(|r| r.path).unwrap_or_else(|| h.to_path.clone());
-                let exists = current_path.exists();
+                let row = db.by_id(h.file_id).ok().flatten();
+                let (current_path, status) = crate::core::history_current_path(&h, row.as_ref());
+                let problem = status.as_ref().err().map(HistoryProblem::for_error);
+                let can_locate = row.as_ref().is_some_and(|row| row.inode != 0)
+                    && matches!(problem, Some(HistoryProblem::Missing | HistoryProblem::Changed));
                 let search_haystack = format!("{from_name} {to_name} {dir}").to_lowercase();
                 HistoryItem {
                     id: h.id,
@@ -823,8 +1174,9 @@ impl NameliaApp {
                     kind_label,
                     is_convert,
                     dir,
-                    current_path,
-                    exists,
+                    current_path: current_path.to_path_buf(),
+                    problem,
+                    can_locate,
                     undone: h.undone,
                     search_haystack,
                 }
@@ -839,6 +1191,14 @@ impl NameliaApp {
 
     fn reload_recent_history(&mut self) {
         self.recent_history = self.build_history_items(12, false).into_iter().take(3).collect();
+    }
+
+    fn refresh_history(&mut self) {
+        if self.tool_windows.contains(&ToolWindow::History) {
+            self.reload_history();
+        } else {
+            self.reload_recent_history();
+        }
     }
 
     // ---------------------------------------------------------------- search
@@ -856,6 +1216,7 @@ impl NameliaApp {
     }
 
     fn start_search(&mut self, ctx: &egui::Context) {
+        self.search.reset_expansion_for_new_query();
         let q = self.search.query.trim().to_string();
         if q.is_empty() {
             return;
@@ -870,6 +1231,7 @@ impl NameliaApp {
         self.search.message = None;
         self.search.hits.clear();
         self.search.sorted_hits.clear();
+        self.search.visible_limit = SearchState::PAGE_SIZE;
         self.search.selected = None;
         self.search.submitted = q.clone();
         let (core, tx, ctx) = (self.core.clone(), self.search.tx.clone(), ctx.clone());
@@ -877,16 +1239,19 @@ impl NameliaApp {
             folder: self.search.folder.clone(),
             media: self.search.media,
             include_folders: self.search.include_folders,
+            include_files: self.search.expansion.include_files,
+            include_other_extensions: self.search.expansion.include_other_extensions,
         };
         std::thread::spawn(move || {
             let r = core
-                .search_streaming(&q, 30, &scope, &cancel, |u| {
+                .search_streaming(&q, 50, &scope, false, &cancel, |u| {
                     let _ = tx.send((id, SearchMsg::Progress(u)));
-                    ctx.request_repaint();
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
                 })
+                .map(|(hits, _)| hits)
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send((id, SearchMsg::Done(r)));
-            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
 
@@ -921,7 +1286,7 @@ impl NameliaApp {
 
     fn opened(&self, hit: &Hit) {
         let shown: Vec<String> = if self.search.order == Order::Relevance {
-            self.search.hits.iter().map(|h| h.path.clone()).collect()
+            self.search.visible_hits().iter().map(|h| h.path.clone()).collect()
         } else {
             vec![]
         };
@@ -999,7 +1364,7 @@ impl NameliaApp {
         // Search input + scope strip + filter bar
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("🔍").size(16.0).color(p.accent));
+                search_icon(ui, p.accent);
                 let avail = (ui.available_width() - if self.search.query.is_empty() && !self.search.busy { 78.0 } else { 112.0 }).max(120.0);
                 let te = egui::TextEdit::singleline(&mut self.search.query)
                     .hint_text("例：Amazonの請求書、海の写真、先週の会議メモ")
@@ -1007,12 +1372,15 @@ impl NameliaApp {
                     .frame(egui::Frame::NONE)
                     .font(egui::TextStyle::Heading);
                 let r = ui.add(te);
+                if r.changed() {
+                    self.search.reset_expansion_for_new_query();
+                }
                 if self.search.focus {
                     r.request_focus();
                     self.search.focus = false;
                 }
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if !self.search.busy && !self.search.query.is_empty() && ui.small_button("✕").on_hover_text("クリア").clicked() {
+                if !self.search.busy && !self.search.query.is_empty() && ui.small_button("×").on_hover_text("クリア").clicked() {
                     clear_clicked = true;
                 }
                 if self.search.busy {
@@ -1036,7 +1404,7 @@ impl NameliaApp {
                     } else {
                         for dir in &watch_dirs {
                             let active = self.search.folder.as_deref() == Some(dir.as_path());
-                            let label = format!("📁 {}", crate::fsutil::name_of(dir));
+                            let label = crate::fsutil::name_of(dir);
                             if scope_chip(ui, p, &label, active).on_hover_text(parent_display_full(dir)).clicked() {
                                 self.search.folder = if active { None } else { Some(dir.clone()) };
                                 trigger_search = true;
@@ -1044,7 +1412,7 @@ impl NameliaApp {
                         }
                     }
                     if let Some(custom) = self.search.folder.clone().filter(|f| !watch_dirs.contains(f)) {
-                        let label = format!("📁 {} ✕", crate::fsutil::name_of(&custom));
+                        let label = format!("{} ×", crate::fsutil::name_of(&custom));
                         if scope_chip(ui, p, &label, true).on_hover_text(parent_display_full(&custom)).clicked() {
                             self.search.folder = None;
                             trigger_search = true;
@@ -1080,15 +1448,28 @@ impl NameliaApp {
                         ui.selectable_value(&mut self.search.media, Some(SearchMedia::Audio), "音声のみ");
                     });
                 if self.search.media != prev_media {
+                    if self.search.media.is_some() {
+                        self.search.expansion.include_files = false;
+                    }
                     trigger_search = true;
                 }
 
                 if self.search.include_folders
-                    && scope_chip(ui, p, "📁 フォルダ含む ✕", true)
+                    && scope_chip(ui, p, "フォルダ含む ×", true)
                         .on_hover_text("検索結果にフォルダを含めるのを解除")
                         .clicked()
                 {
                     self.search.include_folders = false;
+                    trigger_search = true;
+                }
+                if self.search.expansion.include_files && scope_chip(ui, p, "ファイル含む ×", true).clicked() {
+                    self.search.expansion.include_files = false;
+                    trigger_search = true;
+                }
+                if self.search.expansion.include_other_extensions
+                    && scope_chip(ui, p, "その他の拡張子含む ×", true).clicked()
+                {
+                    self.search.expansion.include_other_extensions = false;
                     trigger_search = true;
                 }
 
@@ -1119,11 +1500,27 @@ impl NameliaApp {
                     }
                 });
             });
+            if !self.search.query.trim().is_empty() {
+                let suggestion = self.search.expansion_suggestion(self.core.cfg_snapshot().search_other_extensions);
+                if let Some(label) = suggestion.label() {
+                    ui.add_space(4.0);
+                    if ui.button(label).clicked() {
+                        self.search.expanded_query = self.search.query.trim().to_string();
+                        if suggestion.include_files {
+                            self.search.media = None;
+                            self.search.expansion.include_files = true;
+                        }
+                        self.search.expansion.include_other_extensions |= suggestion.include_other_extensions;
+                        trigger_search = true;
+                    }
+                }
+            }
         });
 
         if clear_clicked {
             self.stop_search(false);
             self.search.query.clear();
+            self.search.reset_expansion_for_new_query();
             self.search.include_folders = false;
             self.search.message = None;
             self.search.focus = true;
@@ -1138,9 +1535,7 @@ impl NameliaApp {
             return;
         }
         if open_folder_settings {
-            self.reload_settings();
-            self.settings.tab = 0;
-            self.page = Page::Settings;
+            self.open_settings(&ctx, true);
             return;
         }
         if trigger_search && !self.search.query.trim().is_empty() {
@@ -1152,6 +1547,7 @@ impl NameliaApp {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) && (!self.search.query.is_empty() || self.search.busy) {
             self.stop_search(false);
             self.search.query.clear();
+            self.search.reset_expansion_for_new_query();
             self.search.include_folders = false;
             self.search.message = None;
             self.search.focus = true;
@@ -1180,9 +1576,7 @@ impl NameliaApp {
                 });
             });
             if open_settings {
-                self.reload_settings();
-                self.settings.tab = 0;
-                self.page = Page::Settings;
+                self.open_settings(&ctx, true);
             } else if search_all {
                 self.search.folder = None;
                 if !self.search.query.trim().is_empty() {
@@ -1230,7 +1624,7 @@ impl NameliaApp {
 
         // Keyboard navigation across hits when search input doesn't own arrow keys
         if !self.search.sorted_hits.is_empty() {
-            let len = self.search.sorted_hits.len();
+            let len = self.search.visible_hits().len();
             if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
                 self.search.selected = Some(self.search.selected.map_or(0, |s| (s + 1).min(len - 1)));
             } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
@@ -1272,7 +1666,7 @@ impl NameliaApp {
                 .inner_margin(Margin::symmetric(12, 7))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("ℹ 強い一致は見つかりませんでした — もしかしてこれらですか？（弱い一致）").small().color(p.weak));
+                        ui.label(RichText::new("強い一致は見つかりませんでした — もしかしてこれらですか？（弱い一致）").small().color(p.weak));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("対象フォルダを変更…").clicked() {
                                 open_settings = true;
@@ -1282,9 +1676,7 @@ impl NameliaApp {
                 });
             ui.add_space(6.0);
             if open_settings {
-                self.reload_settings();
-                self.settings.tab = 0;
-                self.page = Page::Settings;
+                self.open_settings(&ctx, true);
                 return;
             }
         }
@@ -1313,7 +1705,7 @@ impl NameliaApp {
                                     action = Some((hit.clone(), "open"));
                                 }
                             } else if thumb_clickable(ui, &mut self.thumbs, &hp, 148.0, Some(hk)).clicked() {
-                                self.preview_path = Some(hp.clone());
+                                self.search.preview_path = Some(hp.clone());
                             }
                         });
                         ui.add_space(10.0);
@@ -1385,7 +1777,8 @@ impl NameliaApp {
                             .inner_margin(Margin::symmetric(14, 7))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("📁").color(p.gold));
+                                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                                    paint_folder(ui, rect, p.gold);
                                     ui.label(RichText::new(format!("{} に{}件集中", crate::fsutil::name_of(&cluster_dir), cluster_count)).small());
                                     if ui.add(egui::Button::new(RichText::new("フォルダを含めて検索").color(Color32::WHITE).small()).fill(p.accent)).clicked() {
                                         enable_folders = true;
@@ -1406,8 +1799,10 @@ impl NameliaApp {
         }
 
         let hits = &self.search.sorted_hits;
+        let shown = self.search.visible_limit;
+        let mut show_more = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for (i, h) in hits.iter().enumerate() {
+            for (i, h) in hits.iter().take(shown).enumerate() {
                 let path = PathBuf::from(&h.path);
                 let hk = kind_from_str(&h.kind);
                 let is_folder = h.kind == "folder";
@@ -1471,7 +1866,15 @@ impl NameliaApp {
                 });
                 ui.add_space(4.0);
             }
+            if hits.len() > shown {
+                ui.vertical_centered(|ui| {
+                    show_more = ui.button("もっと見る").clicked();
+                });
+            }
         });
+        if show_more {
+            self.search.visible_limit += SearchState::PAGE_SIZE;
+        }
 
         if let Some((h, what)) = action {
             let path = PathBuf::from(&h.path);
@@ -1509,40 +1912,63 @@ impl NameliaApp {
         else {
             return;
         };
-        self.tidy_folder_path(ctx, dir);
+        self.tidy_folder_paths(ctx, vec![dir], Vec::new());
     }
 
-    fn tidy_folder_path(&mut self, ctx: &egui::Context, dir: PathBuf) {
-        match self.core.scan_folder(&dir, true) {
-            Ok(files) if files.is_empty() => {
+    fn tidy_folder_paths(&mut self, ctx: &egui::Context, dirs: Vec<PathBuf>, mut files: Vec<PathBuf>) {
+        let single_dir = dirs.len() == 1 && files.is_empty();
+        let mut seen: HashSet<_> = files.iter().cloned().collect();
+        let mut errors = Vec::new();
+        for dir in &dirs {
+            match self.core.scan_folder(dir, true) {
+                Ok(folder_files) => files.extend(folder_files.into_iter().take(200).filter(|path| seen.insert(path.clone()))),
+                Err(err) => errors.push(format!("{}: {err:#}", dir.display())),
+            }
+        }
+        if !errors.is_empty() {
+            crate::platform::notify("フォルダを読めませんでした", &errors.join("\n"));
+        }
+        if files.is_empty() {
+            if errors.is_empty() {
                 crate::platform::notify("名前を付け直すファイルは見つかりませんでした", "「IMG_1234」「スクリーンショット…」のような機械的な名前の画像・動画・書類・音声が見つかりませんでした。");
             }
-            Ok(mut files) => {
-                files.truncate(200);
-                let title = format!("「{}」を整理 — {}件", crate::fsutil::name_of(&dir), files.len());
-                self.start_rename_with(ctx, files, true, Some(title));
-            }
-            Err(e) => crate::platform::notify("フォルダを読めませんでした", &format!("{e:#}")),
+            return;
         }
+        let n = files.len();
+        let title = if single_dir {
+            format!("「{}」を整理 — {n}件", crate::fsutil::name_of(&dirs[0]))
+        } else {
+            format!("ドロップしたファイルを整理 — {n}件")
+        };
+        self.start_rename_with(ctx, files, true, Some(title));
     }
 
     fn open_history(&mut self, ctx: &egui::Context) {
         self.reload_history();
-        self.page = Page::History;
-        self.show(ctx);
+        self.open_tool(ctx, ToolWindow::History);
+    }
+
+    fn reset_rename(&mut self) {
+        self.rename.cancelled.store(true, Ordering::Release);
+        self.rename = Arc::new(RenameSession::default());
+        self.rename_applied = 0;
+        self.rename_hide_at = None;
     }
 
     fn start_rename_with(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, selectable: bool, title: Option<String>) {
-        let mut items = self.rename.lock().unwrap();
-        if selectable || self.rename_selectable || self.page != Page::Rename || self.renaming || items.iter().all(|i| i.result.is_some()) {
-            items.clear();
+        self.rename_hide_at = None;
+        if selectable || self.rename_selectable || self.page != Page::Rename || self.renaming
+            || self.rename.items.lock().unwrap().iter().all(|item| item.result.is_some())
+        {
+            self.reset_rename();
             self.rename_selectable = selectable;
             self.rename_title = title;
-            self.rename_applied = 0;
         }
+        let mut items = self.rename.items.lock().unwrap();
         let start = items.len();
+        let mut seen: HashSet<_> = items.iter().map(|item| item.path.clone()).collect();
         for p in paths {
-            if items.iter().any(|i| i.path == p) {
+            if !seen.insert(p.clone()) {
                 continue;
             }
             items.push(RenameItem {
@@ -1560,13 +1986,17 @@ impl NameliaApp {
         let todo: Vec<(usize, PathBuf)> = items.iter().enumerate().skip(start).map(|(i, it)| (i, it.path.clone())).collect();
         drop(items);
         let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(todo)));
-        for _ in 0..2 {
+        let workers = queue.lock().unwrap().len().min(2);
+        for _ in 0..workers {
             let (core, list, ctx, queue) = (self.core.clone(), self.rename.clone(), ctx.clone(), queue.clone());
             std::thread::spawn(move || loop {
+                if list.cancelled.load(Ordering::Acquire) {
+                    break;
+                }
                 let Some((i, p)) = queue.lock().unwrap().pop_front() else { break };
                 let r = core.name_file(&p, false);
-                let cfg = core.cfg();
-                let mut l = list.lock().unwrap();
+                let cfg = core.cfg_snapshot();
+                let mut l = list.items.lock().unwrap();
                 if let Some(it) = l.get_mut(i).filter(|it| it.path == p) {
                     match r {
                         Ok((prop, _)) => {
@@ -1586,7 +2016,7 @@ impl NameliaApp {
                     it.loading = false;
                 }
                 drop(l);
-                ctx.request_repaint();
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
             });
         }
         self.page = Page::Rename;
@@ -1594,34 +2024,24 @@ impl NameliaApp {
     }
 
     fn apply_rename(&mut self, ctx: &egui::Context) {
+        if self.renaming {
+            return;
+        }
+        let jobs = self.rename.jobs();
+        if jobs.is_empty() {
+            return;
+        }
         self.renaming = true;
-        let selectable = self.rename_selectable;
         let (core, list, ctx) = (self.core.clone(), self.rename.clone(), ctx.clone());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let jobs: Vec<(usize, PathBuf, String)> = list
-                .lock()
-                .unwrap()
-                .iter()
-                .enumerate()
-                .filter(|(_, it)| it.result.is_none() && !it.loading && it.include)
-                .map(|(i, it)| (i, it.path.clone(), it.selected_name()))
-                .filter(|(_, _, n)| !n.is_empty())
-                .collect();
-            for (i, p, name) in jobs {
-                let r = core.rename_to(&p, &name);
-                let mut l = list.lock().unwrap();
-                match r {
-                    Ok(new) => l[i].result = Some(crate::fsutil::name_of(&new)),
-                    Err(e) => l[i].error = Some(format!("{e:#}")),
-                }
-            }
-            let all = list.lock().unwrap().iter().all(|i| i.result.is_some() || !i.include);
-            if !selectable && all {
-                std::thread::sleep(Duration::from_millis(700));
-                let _ = tx.send(Msg::Do(Action::Background));
-            }
-            ctx.request_repaint();
+            list.apply(jobs, |path, name| {
+                let result = core.rename_to(path, name);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                result
+            });
+            let _ = tx.send(Msg::RenameApplied(list));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
 
@@ -1629,31 +2049,32 @@ impl NameliaApp {
         let ctx = ui.ctx().clone();
         let p = palette(ui);
         let selectable = self.rename_selectable;
+        let busy = self.renaming;
 
         let (n, done, checked, applied, pending_cnt) = {
-            let l = self.rename.lock().unwrap();
+            let l = self.rename.items.lock().unwrap();
             let n = l.len();
             let done = l.iter().filter(|i| !i.loading).count();
             let checked = l.iter().filter(|i| i.include && i.result.is_none()).count();
             let applied = l.iter().filter(|i| i.result.is_some()).count();
-            let pending = l.iter().filter(|i| i.include && i.result.is_none() && !i.loading && !i.selected_name().is_empty()).count();
+            let pending = l.iter().filter(|i| i.ready_name().is_some()).count();
             (n, done, checked, applied, pending)
         };
         if applied > self.rename_applied {
             self.rename_applied = applied;
             self.reload_recent_history();
         }
-        let finished_batch = selectable && applied > 0 && pending_cnt == 0 && !self.renaming;
+        let finished_batch = selectable && applied > 0 && checked == 0 && !busy;
 
         ui.horizontal(|ui| {
             ui.heading(self.rename_title.clone().unwrap_or_else(|| if n == 1 { "名前を付ける".to_string() } else { format!("{n}個のファイルに名前を付ける") }));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if selectable {
-                    if ui.link("すべて解除").clicked() {
-                        self.rename.lock().unwrap().iter_mut().for_each(|i| if i.result.is_none() { i.include = false; });
+                    if ui.add_enabled(!busy, egui::Link::new("すべて解除")).clicked() {
+                        self.rename.items.lock().unwrap().iter_mut().for_each(|i| if i.result.is_none() { i.include = false; });
                     }
-                    if ui.link("すべて選択").clicked() {
-                        self.rename.lock().unwrap().iter_mut().for_each(|i| if i.result.is_none() { i.include = true; });
+                    if ui.add_enabled(!busy, egui::Link::new("すべて選択")).clicked() {
+                        self.rename.items.lock().unwrap().iter_mut().for_each(|i| if i.result.is_none() { i.include = true; });
                     }
                     ui.weak(format!("選択中: {checked} / {n}件"));
                 }
@@ -1670,7 +2091,7 @@ impl NameliaApp {
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("✓ {applied}件の名前を変更しました。履歴からいつでも元に戻せます。")).color(p.ok).strong());
+                        ui.label(RichText::new(format!("{applied}件の名前を変更しました。履歴からいつでも元に戻せます。")).color(p.ok).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("変更の履歴を見る").clicked() {
                                 self.open_history(&ctx);
@@ -1682,14 +2103,10 @@ impl NameliaApp {
 
         ui.add_space(4.0);
         let ready = pending_cnt > 0;
-        let busy = self.renaming && self.rename.lock().unwrap().iter().any(|i| i.result.is_none() && i.error.is_none());
-        if !busy {
-            self.renaming = false;
-        }
 
         let mut clicked_preview: Option<PathBuf> = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 52.0).show(ui, |ui| {
-            let mut items = self.rename.lock().unwrap();
+            let mut items = self.rename.items.lock().unwrap();
             for it in items.iter_mut() {
                 let row_alpha = if selectable && !it.include && it.result.is_none() { 0.55 } else { 1.0 };
                 let row_frame = egui::Frame::new()
@@ -1700,7 +2117,7 @@ impl NameliaApp {
                 row_frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if selectable && it.result.is_none() {
-                            ui.checkbox(&mut it.include, "");
+                            ui.add_enabled(!busy, egui::Checkbox::new(&mut it.include, ""));
                         }
                         let thumb_sz = if selectable { 48.0 } else { 72.0 };
                         if thumb_clickable(ui, &mut self.thumbs, &it.path, thumb_sz, None)
@@ -1717,7 +2134,7 @@ impl NameliaApp {
                                     if it.include && it.result.is_none() {
                                         old_rt = old_rt.strikethrough();
                                     }
-                                    ui.add(egui::Label::new(old_rt).truncate());
+                                    ui.add(egui::Label::new(old_rt).truncate()).on_hover_text(it.path.to_string_lossy());
                                     if !it.loading && it.result.is_none() {
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             let lbl = if it.expanded { "閉じる ▲" } else { "候補を変更 ▼" };
@@ -1733,7 +2150,7 @@ impl NameliaApp {
                                         ui.weak("解析中…");
                                     });
                                 } else if let Some(r) = &it.result {
-                                    ui.colored_label(p.ok, format!("✓ {r}"));
+                                    ui.colored_label(p.ok, format!("{r}"));
                                 } else {
                                     let chosen = it.selected_name();
                                     if !chosen.is_empty() {
@@ -1749,15 +2166,17 @@ impl NameliaApp {
 
                             if (!selectable || it.expanded) && it.result.is_none() && !it.loading {
                                 ui.add_space(4.0);
-                                for (k, o) in it.options.iter().enumerate() {
-                                    ui.radio_value(&mut it.choice, k, o);
-                                }
-                                let custom = it.options.len();
-                                ui.radio_value(&mut it.choice, custom, "自分で入力");
-                                if it.choice == custom || it.options.is_empty() {
-                                    it.choice = custom;
-                                    ui.add(egui::TextEdit::singleline(&mut it.custom).hint_text("新しい名前（拡張子は自動）").desired_width(360.0));
-                                }
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    for (k, o) in it.options.iter().enumerate() {
+                                        ui.radio_value(&mut it.choice, k, o);
+                                    }
+                                    let custom = it.options.len();
+                                    ui.radio_value(&mut it.choice, custom, "自分で入力");
+                                    if it.choice == custom || it.options.is_empty() {
+                                        it.choice = custom;
+                                        ui.add(egui::TextEdit::singleline(&mut it.custom).hint_text("新しい名前（拡張子は自動）").desired_width(360.0));
+                                    }
+                                });
                             } else if !selectable && it.loading {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
@@ -1765,7 +2184,7 @@ impl NameliaApp {
                                 });
                             } else if !selectable {
                                 if let Some(r) = &it.result {
-                                    ui.colored_label(p.ok, format!("✓ 変更しました: {r}"));
+                                    ui.colored_label(p.ok, format!("変更しました: {r}"));
                                 }
                             }
                             if let Some(e) = &it.error {
@@ -1791,7 +2210,7 @@ impl NameliaApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !finished_batch {
-                    let label = if selectable { format!("{checked}件の名前を変更") } else { "名前を変更".into() };
+                    let label = if busy { "変更中…".into() } else if selectable { format!("{pending_cnt}件の名前を変更") } else { "名前を変更".into() };
                     let go = egui::Button::new(RichText::new(label).color(Color32::WHITE).strong()).fill(p.accent);
                     if ui.add_enabled(ready && !busy, go).clicked() || (ready && !busy && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command)) {
                         self.apply_rename(&ctx);
@@ -1799,8 +2218,7 @@ impl NameliaApp {
                 }
                 let cancel_label = if finished_batch { "閉じる" } else { "キャンセル" };
                 if ui.button(cancel_label).clicked() {
-                    self.rename.lock().unwrap().clear();
-                    self.rename_applied = 0;
+                    self.reset_rename();
                     self.page = Page::Guide;
                     if !selectable {
                         self.hide(&ctx);
@@ -1814,18 +2232,18 @@ impl NameliaApp {
 
     fn history_page(&mut self, ui: &mut egui::Ui) {
         let p = palette(ui);
-        ui.horizontal(|ui| {
-            VStack_header(ui, "変更の履歴", "Nameliaが変えた名前や形式は、すべてここから元に戻せます。ファイルを上書きすることはありません。", p.weak);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("↻ 再読み込み").clicked() {
-                    self.reload_history();
-                }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("再読み込み").clicked() {
+                self.reload_history();
+            }
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                VStack_header(ui, "変更の履歴", "名前や形式を変更した履歴から元に戻せます。", p.weak);
             });
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.history_filter).hint_text("履歴を絞り込み…").desired_width(240.0));
-            if !self.history_filter.is_empty() && ui.small_button("✕").clicked() {
+            if !self.history_filter.is_empty() && ui.small_button("×").clicked() {
                 self.history_filter.clear();
             }
             ui.checkbox(&mut self.history_only_restorable, "復元可能のみ");
@@ -1840,7 +2258,7 @@ impl NameliaApp {
             .history
             .iter()
             .filter(|h| {
-                if self.history_only_restorable && (h.undone || !h.exists) {
+                if self.history_only_restorable && (h.undone || h.problem.is_some()) {
                     return false;
                 }
                 filter.is_empty() || h.search_haystack.contains(&filter)
@@ -1855,6 +2273,7 @@ impl NameliaApp {
         }
 
         let mut restore = None;
+        let mut locate = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for h in &visible_rows {
                 let alpha = if h.undone { 0.65 } else { 1.0 };
@@ -1864,22 +2283,46 @@ impl NameliaApp {
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
+                        // Reserve the controls before laying out potentially long filenames.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if h.undone {
+                                ui.weak("元に戻しました");
+                            } else if let Some(problem) = h.problem {
+                                if h.can_locate {
+                                    if ui.button("場所を指定…").on_hover_text(problem.label()).clicked() {
+                                        locate = Some((h.id, h.current_path.clone()));
+                                    }
+                                } else {
+                                    ui.add_enabled(false, egui::Button::new("元に戻す"))
+                                        .on_disabled_hover_text(problem.label());
+                                }
+                            } else {
+                                if ui.button("元に戻す").clicked() {
+                                    restore = Some(h.id);
+                                }
+                                if ui.button("場所を開く").clicked() {
+                                    crate::platform::reveal(&h.current_path);
+                                }
+                            }
+
+                            let width = ui.available_width();
+                            ui.allocate_ui_with_layout(Vec2::new(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.set_max_width(width);
                                 ui.horizontal(|ui| {
-                                    let mut from_rt = RichText::new(&h.from_name).color(p.weak);
-                                    if !h.undone {
-                                        from_rt = from_rt.strikethrough();
-                                    }
-                                    ui.label(from_rt);
-                                    ui.label(RichText::new("→").color(if h.undone { p.weak } else { p.accent }));
-                                    let mut to_rt = RichText::new(&h.to_name);
+                                    let name_width = ((ui.available_width() - 32.0) / 2.0).max(0.0);
+                                    let mut from = RichText::new(&h.from_name).color(p.weak);
+                                    let mut to = RichText::new(&h.to_name);
                                     if h.undone {
-                                        to_rt = to_rt.strikethrough().color(p.weak);
+                                        to = to.strikethrough().color(p.weak);
                                     } else {
-                                        to_rt = to_rt.strong();
+                                        from = from.strikethrough();
+                                        to = to.strong();
                                     }
-                                    ui.label(to_rt);
+                                    ui.add_sized([name_width, 0.0], egui::Label::new(from).truncate())
+                                        .on_hover_text(&h.from_name);
+                                    ui.colored_label(if h.undone { p.weak } else { p.accent }, "→");
+                                    ui.add_sized([name_width, 0.0], egui::Label::new(to).truncate())
+                                        .on_hover_text(&h.to_name);
                                 });
                                 ui.horizontal(|ui| {
                                     let bcol = if h.is_convert { p.gold } else { p.accent };
@@ -1890,18 +2333,12 @@ impl NameliaApp {
                                         .show(ui, |ui| {
                                             ui.label(RichText::new(h.kind_label).small().color(bcol));
                                         });
-                                    ui.weak(format!("{} · {}", h.when, h.dir));
+                                    ui.add(egui::Label::new(RichText::new(format!("{} · {}", h.when, h.dir)).color(p.weak)).truncate())
+                                        .on_hover_text(parent_display_full(&h.current_path));
                                 });
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if h.undone {
-                                    ui.weak("元に戻しました");
-                                } else {
-                                    if ui.add_enabled(h.exists, egui::Button::new("元に戻す")).clicked() {
-                                        restore = Some(h.id);
-                                    }
-                                    if h.exists && ui.button("場所を開く").clicked() {
-                                        crate::platform::reveal(&h.current_path);
+                                if !h.undone {
+                                    if let Some(problem) = h.problem {
+                                        ui.colored_label(p.gold, problem.label());
                                     }
                                 }
                             });
@@ -1910,10 +2347,35 @@ impl NameliaApp {
                 ui.add_space(4.0);
             }
         });
+
         if let Some(id) = restore {
-            self.history_note = self.core.restore_entry(id).err().map(|e| format!("{e:#}"));
-            self.reload_history();
+            self.restore_history(id, None);
         }
+        if let Some((id, old_path)) = locate {
+            let mut dialog = rfd::FileDialog::new().set_title("移動したファイルを選ぶ");
+            if let Some(parent) = old_path.parent().filter(|p| p.is_dir()) {
+                dialog = dialog.set_directory(parent);
+            }
+            if let Some(path) = dialog.pick_file() {
+                self.restore_history(id, Some(&path));
+            }
+        }
+    }
+
+    fn restore_history(&mut self, id: i64, path: Option<&Path>) {
+        let result = match path {
+            Some(path) => self.core.restore_entry_at(id, path),
+            None => self.core.restore_entry(id),
+        };
+        self.history_note = result.err().map(|error| {
+            let detail = error.downcast_ref::<std::io::Error>().map(HistoryProblem::for_error);
+            match detail {
+                Some(HistoryProblem::Permission) => format!("ファイルまたはフォルダへのアクセスが拒否されました。{error:#}"),
+                Some(HistoryProblem::Changed) => format!("選択したファイルを履歴の元ファイルと照合できませんでした。{error:#}"),
+                _ => format!("元に戻せませんでした。{error:#}"),
+            }
+        });
+        self.refresh_history();
     }
 
     // ---------------------------------------------------------------- settings
@@ -1960,7 +2422,9 @@ impl NameliaApp {
                         let mut remove = None;
                         for (i, d) in c.watch_dirs.iter().enumerate() {
                             ui.horizontal(|ui| {
-                                ui.add(egui::Label::new(format!("📁 {}", parent_display_full(d))).truncate());
+                                let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                                paint_folder(ui, rect, p.weak);
+                                ui.add(egui::Label::new(parent_display_full(d)).truncate());
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.small_button("削除").on_hover_text("監視をやめる").clicked() {
                                         remove = Some(i);
@@ -2123,7 +2587,7 @@ impl NameliaApp {
                                         Ok(()) => "準備できました".into(),
                                         Err(e) => format!("失敗しました: {e:#}"),
                                     });
-                                    ctx.request_repaint();
+                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
                                 });
                             }
                             if let Some(w) = warming {
@@ -2176,6 +2640,7 @@ impl NameliaApp {
                     section(ui, "検索");
                     card(ui, |ui| {
                         toggle_row(ui, &mut c.show_search_folders, "検索画面に対象フォルダを表示");
+                        toggle_row(ui, &mut c.search_other_extensions, "検索に常に .log などの拡張子を含める");
                         ui.separator();
                         toggle_row(ui, &mut c.search_semantic, "意味検索を使う（検索用データをこのPCに保存）");
                         ui.separator();
@@ -2183,7 +2648,7 @@ impl NameliaApp {
                         ui.separator();
                         toggle_row(ui, &mut c.store_ocr_text, "OCRの文字列を保存して検索を速くする");
                         ui.separator();
-                        ui.add_enabled(!c.search_semantic, egui::Slider::new(&mut c.search_rerank_top, 10..=200).text("従来の検索でAIが比較する候補数"));
+                        ui.add_enabled(!c.search_semantic || c.search_use_images, egui::Slider::new(&mut c.search_rerank_top, 10..=200).text("AIが比較する候補数"));
                     });
                     section(ui, "学習");
                     card(ui, |ui| {
@@ -2208,22 +2673,17 @@ impl NameliaApp {
         }
     }
 
-    fn save_settings_if_due(&mut self) {
+    fn save_settings(&mut self, immediate: bool) {
         let Some(t) = self.settings.changed_at else { return };
-        if t.elapsed() < Duration::from_millis(500) {
+        if !immediate && t.elapsed() < Duration::from_millis(500) {
             return;
         }
         self.settings.changed_at = None;
         if self.settings.cfg == self.settings.saved_cfg {
             return;
         }
-        let old_mode = self.core.cfg().mode;
-        let old_gpu = self.core.cfg().model.gpu_layers;
         match self.core.set_cfg(self.settings.cfg.clone()) {
             Ok(()) => {
-                if old_mode != self.settings.cfg.mode || old_gpu != self.settings.cfg.model.gpu_layers {
-                    self.core.model.shutdown();
-                }
                 self.settings.saved_cfg = self.settings.cfg.clone();
                 self.watch_dirs = self.settings.cfg.watch_dirs.clone();
                 self.show_search_folders = self.settings.cfg.show_search_folders;
@@ -2234,6 +2694,82 @@ impl NameliaApp {
     }
 
     // ---------------------------------------------------------------- guide (home)
+
+    fn search_setup_page(&mut self, ui: &mut egui::Ui) {
+        let Some(setup) = self.search_setup.as_mut() else { return };
+        let p = palette(ui);
+        let mut confirmed = false;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space(32.0);
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(540.0);
+                ui.heading("検索モデルを選ぶ");
+                ui.label("画像の内容から探すなら2Bの方が正確です。600Mはより高速で、メモリの消費も少なくなります。");
+                ui.add_space(9.0);
+                for (mode, title, detail) in [
+                    (Mode::Advanced, "d1-2B", "精度重視 · 約1.8 GB"),
+                    (Mode::Standard, "d1-omni-600M", "速度・省メモリ重視 · 約0.9 GB"),
+                ] {
+                    card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut setup.selection, mode, RichText::new(title).strong());
+                            if setup.recommendation.suggested == mode {
+                                ui.colored_label(p.accent, "推奨");
+                            }
+                        });
+                        ui.weak(detail);
+                    });
+                    ui.add_space(5.0);
+                }
+                let memory = setup.recommendation.memory;
+                if memory != SearchMemory::Sufficient {
+                    card(ui, |ui| {
+                        ui.colored_label(p.gold, if memory == SearchMemory::VeryLimited {
+                            "メモリに余裕がありません。600Mでもモデルを起動できない場合があります。"
+                        } else {
+                            "2Bを動かすにはメモリに余裕がありません。600Mを推奨します。"
+                        });
+                        if let (Some(total), Some(available)) = (setup.recommendation.total_bytes, setup.recommendation.available_bytes) {
+                            let gib = (1024_u64 * 1024 * 1024) as f64;
+                            ui.weak(format!("搭載メモリ {:.1} GB · 現在利用可能な目安 {:.1} GB",
+                                            total as f64 / gib, available as f64 / gib));
+                        }
+                    });
+                }
+                if let Some(error) = &setup.error {
+                    ui.colored_label(p.err, error);
+                }
+                ui.add_space(8.0);
+                ui.weak("あとから設定で変更できます。モデルは必要になったときにダウンロードします。");
+                if primary_button(ui, "はじめる").clicked() {
+                    confirmed = true;
+                }
+            });
+        });
+
+        if confirmed {
+            let mode = setup.selection;
+            self.save_settings(true);
+            let mut cfg = self.core.cfg();
+            cfg.mode = mode;
+            cfg.search_model_choice_pending = false;
+            match self.core.set_cfg(cfg) {
+                Ok(()) => {
+                    self.settings.cfg.mode = mode;
+                    self.settings.cfg.search_model_choice_pending = false;
+                    self.settings.saved_cfg.mode = mode;
+                    self.settings.saved_cfg.search_model_choice_pending = false;
+                    self.status_mode = mode;
+                    self.search_setup = None;
+                }
+                Err(error) => {
+                    if let Some(setup) = self.search_setup.as_mut() {
+                        setup.error = Some(format!("設定を保存できませんでした。{error:#}"));
+                    }
+                }
+            }
+        }
+    }
 
     fn guide_page(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
@@ -2254,7 +2790,7 @@ impl NameliaApp {
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if primary_button(ui, "✨ フォルダを整理してみる…").clicked() {
+                    if primary_button(ui, "フォルダを整理してみる…").clicked() {
                         self.tidy_folder(&ctx);
                     }
                     if ui.button("ファイルを選ぶ…").clicked() {
@@ -2292,7 +2828,13 @@ impl NameliaApp {
                                 ui.weak(&h.dir);
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add_enabled(h.exists, egui::Button::new("元に戻す")).clicked() {
+                                let response = ui.add_enabled(h.problem.is_none(), egui::Button::new("元に戻す"));
+                                let response = if let Some(problem) = h.problem {
+                                    response.on_disabled_hover_text(problem.label())
+                                } else {
+                                    response
+                                };
+                                if response.clicked() {
                                     undo_id = Some(h.id);
                                 }
                             });
@@ -2302,8 +2844,10 @@ impl NameliaApp {
                         }
                     }
                     if let Some(id) = undo_id {
-                        let _ = self.core.restore_entry(id);
-                        self.reload_recent_history();
+                        self.restore_history(id, None);
+                    }
+                    if let Some(note) = &self.history_note {
+                        ui.colored_label(p.err, note);
                     }
                 }
             });
@@ -2313,7 +2857,7 @@ impl NameliaApp {
             // Usage tips (collapsible, matching macOS)
             card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let toggle_lbl = if self.guide_show_tips { "▼ 使い方のヒント" } else { "▶ 使い方のヒント" };
+                    let toggle_lbl = if self.guide_show_tips { "使い方のヒントを閉じる" } else { "使い方のヒントを開く" };
                     if ui.add(egui::Button::new(RichText::new(toggle_lbl).strong()).frame(false)).clicked() {
                         self.guide_show_tips = !self.guide_show_tips;
                     }
@@ -2336,26 +2880,29 @@ impl NameliaApp {
                 }
             });
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button("🔍 検索…").clicked() {
-                    self.handle(&ctx, Action::Search(None));
+        });
+    }
+
+    fn home_actions(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            if ui.button("検索…").clicked() {
+                self.handle(&ctx, Action::Search(None));
+            }
+            if ui.button("変更の履歴…").clicked() {
+                self.open_history(&ctx);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("設定…").clicked() {
+                    self.handle(&ctx, Action::Settings);
                 }
-                if ui.button("履歴…").clicked() {
-                    self.open_history(&ctx);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("設定…").clicked() {
-                        self.handle(&ctx, Action::Settings);
-                    }
-                });
             });
         });
     }
 
     fn hide(&mut self, ctx: &egui::Context) {
         self.visible = false;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Visible(false));
     }
 
     fn process_messages(&mut self, ctx: &egui::Context) {
@@ -2363,10 +2910,20 @@ impl NameliaApp {
             match m {
                 Msg::Do(Action::Background) => {
                     if self.page == Page::Rename && !self.rename_selectable {
-                        self.rename.lock().unwrap().clear();
-                        self.renaming = false;
+                        self.reset_rename();
                         self.page = Page::Guide;
                         self.hide(ctx);
+                    }
+                }
+                Msg::RenameApplied(session) => {
+                    self.renaming = false;
+                    self.refresh_history();
+                    if self.page == Page::Rename && !self.rename_selectable && Arc::ptr_eq(&self.rename, &session)
+                        && session.items.lock().unwrap().iter().all(|item| item.result.is_some() || !item.include)
+                    {
+                        let delay = Duration::from_millis(700);
+                        self.rename_hide_at = Some(Instant::now() + delay);
+                        ctx.request_repaint_after(delay);
                     }
                 }
                 Msg::Do(a) => self.handle(ctx, a),
@@ -2375,11 +2932,16 @@ impl NameliaApp {
                     self.tidy_folder(ctx);
                 }
                 Msg::History => self.open_history(ctx),
+                Msg::HistoryChanged => self.refresh_history(),
                 Msg::Show => self.show(ctx),
                 Msg::Undo => {
-                    let core = self.core.clone();
+                    let (core, tx, ctx) = (self.core.clone(), self.tx.clone(), ctx.clone());
                     std::thread::spawn(move || match core.undo_last(1) {
-                        Ok(v) if !v.is_empty() => crate::platform::notify("元に戻しました", &crate::fsutil::name_of(&v[0].1)),
+                        Ok(v) if !v.is_empty() => {
+                            crate::platform::notify("元に戻しました", &crate::fsutil::name_of(&v[0].1));
+                            let _ = tx.send(Msg::HistoryChanged);
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        }
                         Ok(_) => crate::platform::notify("Namelia", "元に戻す操作はありません"),
                         Err(e) => crate::platform::notify("元に戻せませんでした", &format!("{e:#}")),
                     });
@@ -2390,10 +2952,18 @@ impl NameliaApp {
                     self.pause_item.set_checked(p);
                 }
                 Msg::Quit => {
+                    self.save_settings(true);
                     self.quitting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+        }
+        if self.page != Page::Rename {
+            self.rename_hide_at = None;
+        } else if self.rename_hide_at.is_some_and(|at| Instant::now() >= at) {
+            self.reset_rename();
+            self.page = Page::Guide;
+            self.hide(ctx);
         }
     }
 }
@@ -2449,15 +3019,15 @@ impl eframe::App for NameliaApp {
         self.process_messages(ctx);
         self.thumbs.poll(ctx);
         self.poll_search();
-        self.save_settings_if_due();
+        self.save_settings(false);
         if self.status_at.elapsed() > Duration::from_secs(2) {
-            let c = self.core.cfg();
+            let c = self.core.cfg_snapshot();
             let paused = self.core.paused.load(Ordering::SeqCst);
             let loaded = self.core.model.is_loaded() || self.core.titles.is_loaded() || self.core.semantic.is_loaded();
             self.status_paused = paused;
             self.status_mode = c.mode;
             self.status_loaded = loaded;
-            self.watch_dirs = c.watch_dirs;
+            self.watch_dirs.clone_from(&c.watch_dirs);
             self.show_search_folders = c.show_search_folders;
             self.status = format!(
                 "{} · {} · {}",
@@ -2469,7 +3039,14 @@ impl eframe::App for NameliaApp {
             self.pause_item.set_checked(paused);
             self.status_at = Instant::now();
         }
-        ctx.request_repaint_after(Duration::from_millis(if self.visible { 500 } else { 1500 }));
+        let any_window = self.visible || !self.tool_windows.is_empty();
+        ctx.request_repaint_after(Duration::from_millis(if any_window { 500 } else { 1500 }));
+
+        // A hidden home window normally gets only logic ticks. Give it one UI
+        // pass to create a tool window requested from the tray or hotkey.
+        if self.focus_tool.is_some() && (!self.visible || !ctx.input(|i| i.viewport().visible().unwrap_or(true))) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -2480,6 +3057,11 @@ impl eframe::App for NameliaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let p = palette(ui);
+        if self.page == Page::Guide && self.search_setup.is_some() {
+            egui::CentralPanel::default().show(ui, |ui| self.search_setup_page(ui));
+            self.show_tool_windows(&ctx);
+            return;
+        }
 
         // Handle window-wide drag & drop
         let (hovered_drop, dropped_paths): (bool, Vec<PathBuf>) = ctx.input(|i| {
@@ -2488,59 +3070,35 @@ impl eframe::App for NameliaApp {
             (hov, paths)
         });
         if !dropped_paths.is_empty() {
-            if dropped_paths.len() == 1 && dropped_paths[0].is_dir() {
-                self.tidy_folder_path(&ctx, dropped_paths[0].clone());
-            } else {
-                let files: Vec<PathBuf> = dropped_paths.into_iter().filter(|f| f.is_file()).collect();
+            let (dirs, files): (Vec<_>, Vec<_>) = dropped_paths.into_iter().partition(|p| p.is_dir());
+            let files: Vec<_> = files.into_iter().filter(|p| p.is_file()).collect();
+            if dirs.is_empty() {
                 if !files.is_empty() {
                     self.start_rename(&ctx, files);
                 }
+            } else {
+                self.tidy_folder_paths(&ctx, dirs, files);
             }
         }
 
-        // Top Navigation Bar (Mac-style segmented header + live clickable status pill)
+        // The home window owns the entry points; other pages have a centered title.
         egui::Panel::top("nav").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let icon_rect = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover()).0;
-                egui::Image::new(&self.app_icon).paint_at(ui, icon_rect);
-                ui.label(RichText::new("Namelia").strong().size(16.0));
-                ui.add_space(6.0);
-
-                egui::Frame::new()
-                    .fill(p.pill_bg)
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::symmetric(4, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            for (pg, label) in [
-                                (Page::Guide, "ホーム"),
-                                (Page::Search, "検索"),
-                                (Page::Rename, "名前を付ける"),
-                                (Page::History, "履歴"),
-                                (Page::Settings, "設定"),
-                            ] {
-                                let active = self.page == pg;
-                                let btn = egui::Button::new(
-                                    RichText::new(label).color(if active { Color32::WHITE } else { ui.visuals().text_color() }),
-                                )
-                                .fill(if active { p.accent } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(13));
-                                if ui.add(btn).clicked() {
-                                    match pg {
-                                        Page::Guide => self.reload_recent_history(),
-                                        Page::History => self.reload_history(),
-                                        Page::Settings => self.reload_settings(),
-                                        Page::Search => self.search.focus = true,
-                                        Page::Rename => {}
-                                    }
-                                    self.page = pg;
-                                }
-                            }
-                        });
-                    });
+            ui.add_space(6.0);
+            let center_x = ui.available_rect_before_wrap().center().x;
+            let title = match self.page {
+                Page::Guide => None,
+                Page::Rename => Some("名前を付ける"),
+            };
+            let row = ui.horizontal(|ui| {
+                if title.is_some() {
+                    if ui.button("ホームへ戻る").clicked() {
+                        self.handle(&ctx, Action::Guide);
+                    }
+                } else {
+                    let icon_rect = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover()).0;
+                    egui::Image::new(&self.app_icon).paint_at(ui, icon_rect);
+                    ui.label(RichText::new("Namelia").strong().size(17.0));
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let dot_col = if self.status_paused { p.gold } else { p.ok };
@@ -2574,8 +3132,25 @@ impl eframe::App for NameliaApp {
                     }
                 });
             });
-            ui.add_space(4.0);
+            if let Some(title) = title {
+                ui.painter().text(
+                    egui::pos2(center_x, row.response.rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    title,
+                    egui::FontId::proportional(16.0),
+                    ui.visuals().text_color(),
+                );
+            }
+            ui.add_space(6.0);
         });
+
+        if self.page == Page::Guide {
+            egui::Panel::bottom("home_actions").show(ui, |ui| {
+                ui.add_space(5.0);
+                self.home_actions(ui);
+                ui.add_space(5.0);
+            });
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             if hovered_drop {
@@ -2594,10 +3169,8 @@ impl eframe::App for NameliaApp {
 
             match self.page {
                 Page::Guide => self.guide_page(ui),
-                Page::History => self.history_page(ui),
-                Page::Search => self.search_page(ui),
                 Page::Rename => {
-                    if self.rename.lock().unwrap().is_empty() {
+                    if self.rename.items.lock().unwrap().is_empty() {
                         ui.add_space(48.0);
                         ui.vertical_centered(|ui| {
                             ui.label(RichText::new("名前を付ける画像・動画・書類・音声を選ぶか、ここにドロップしてください").color(p.weak));
@@ -2620,28 +3193,78 @@ impl eframe::App for NameliaApp {
                         self.rename_page(ui);
                     }
                 }
-                Page::Settings => self.settings_page(ui),
             }
         });
 
-        // Quick thumbnail zoom preview window
-        if let Some(preview) = self.preview_path.clone() {
-            let mut open = true;
-            egui::Window::new("プレビュー")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(&ctx, |ui| {
-                    ui.vertical_centered(|ui| {
-                        let _ = thumb_clickable(ui, &mut self.thumbs, &preview, 280.0, None);
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(crate::fsutil::name_of(&preview)).small().color(p.weak));
-                    });
-                });
-            if !open {
-                self.preview_path = None;
+        show_thumbnail_preview(&ctx, &mut self.thumbs, &mut self.preview_path, p.weak);
+        self.show_tool_windows(&ctx);
+    }
+}
+
+impl NameliaApp {
+    fn show_tool_windows(&mut self, ctx: &egui::Context) {
+        let focus_tool = self.focus_tool.take();
+        for tool in ToolWindow::ALL {
+            if !self.tool_windows.contains(&tool) {
+                continue;
             }
+
+            let id = egui::ViewportId::from_hash_of(tool);
+            ctx.show_viewport_immediate(id, tool.builder(&self.window_icon), |ui, class| {
+                let ctx = ui.ctx().clone();
+                if class != egui::ViewportClass::EmbeddedWindow {
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        self.tool_windows.remove(&tool);
+                        match tool {
+                            ToolWindow::Search => {
+                                self.stop_search(true);
+                                self.search.preview_path = None;
+                            }
+                            ToolWindow::Settings => self.save_settings(true),
+                            ToolWindow::History => {}
+                        }
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        return;
+                    }
+                    if focus_tool == Some(tool) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+                egui::CentralPanel::default().show(ui, |ui| match tool {
+                    ToolWindow::Search => self.search_page(ui),
+                    ToolWindow::Settings => self.settings_page(ui),
+                    ToolWindow::History => self.history_page(ui),
+                });
+                if tool == ToolWindow::Search {
+                    show_thumbnail_preview(&ctx, &mut self.thumbs, &mut self.search.preview_path, palette(ui).weak);
+                }
+            });
         }
+    }
+}
+
+fn show_thumbnail_preview(
+    ctx: &egui::Context,
+    thumbs: &mut Thumbs,
+    preview_path: &mut Option<PathBuf>,
+    label_color: Color32,
+) {
+    let Some(preview) = preview_path.as_ref() else { return };
+    let mut open = true;
+    egui::Window::new("プレビュー")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                let _ = thumb_clickable(ui, thumbs, preview, 280.0, None);
+                ui.add_space(6.0);
+                ui.label(RichText::new(crate::fsutil::name_of(preview)).small().color(label_color));
+            });
+        });
+    if !open {
+        *preview_path = None;
     }
 }

@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct GuideView: View {
     @ObservedObject var state: AppState
+    @ObservedObject var settingsStore: SettingsStore
     let chooseFiles: () -> Void
     let tidy: () -> Void
     let search: () -> Void
@@ -15,6 +16,7 @@ struct GuideView: View {
     @State private var dropTargeted = false
     @State private var guideExpanded = false
     @State private var guideHovered = false
+    @State private var searchSetup: InitialSearchSetup?
 
     var body: some View {
         ScrollView {
@@ -145,8 +147,12 @@ struct GuideView: View {
                                     Spacer()
                                     Button("元に戻す") {
                                         Task {
-                                            _ = try? await Engine.shared.run(["restore", "--id", String(e.id)])
-                                            await loadRecent()
+                                            do {
+                                                _ = try await Engine.shared.run(["restore", "--id", String(e.id)])
+                                                await loadRecent()
+                                            } catch {
+                                                NSAlert(error: error).runModal()
+                                            }
                                         }
                                     }
                                     .controlSize(.small)
@@ -219,6 +225,20 @@ struct GuideView: View {
         }
         .frame(minWidth: 520, minHeight: 480)
         .task { await loadRecent() }
+        .task { await settingsStore.load() }
+        .task(id: settingsStore.settings?.searchModelChoicePending) {
+            guard settingsStore.settings?.searchModelChoicePending == true else { return }
+            searchSetup = try? await Engine.shared.json(
+                InitialSearchSetup?.self, ["config", "search-setup"]
+            )
+        }
+        .sheet(item: $searchSetup) { setup in
+            SearchSetupView(setup: setup) { mode in
+                try await settingsStore.completeSearchSetup(mode: mode)
+                searchSetup = nil
+            }
+            .interactiveDismissDisabled()
+        }
     }
 
     private func tipRow(icon: String, title: LocalizedStringKey, body: LocalizedStringKey) -> some View {
@@ -269,5 +289,138 @@ struct GuideView: View {
                 }
             }
         }
+    }
+}
+
+private struct InitialSearchSetup: Decodable, Identifiable {
+    enum Memory: String, Decodable {
+        case sufficient
+        case limited
+        case veryLimited = "very_limited"
+    }
+
+    var id: String { "search-model-setup" }
+    let suggested: String
+    let memory: Memory
+    let totalBytes: Int64?
+    let availableBytes: Int64?
+}
+
+private struct SearchSetupView: View {
+    let setup: InitialSearchSetup
+    let complete: (String) async throws -> Void
+    @State private var selection: String
+    @State private var saving = false
+    @State private var error: String?
+
+    init(setup: InitialSearchSetup, complete: @escaping (String) async throws -> Void) {
+        self.setup = setup
+        self.complete = complete
+        _selection = State(initialValue: setup.suggested)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("検索モデルを選ぶ").font(.title2.bold())
+                Text("画像の内容から探すなら2Bの方が正確です。600Mはより高速で、メモリの消費も少なくなります。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(spacing: 8) {
+                model("advanced", title: "d1-2B", detail: "精度重視 · 約1.8 GB")
+                model("standard", title: "d1-omni-600M", detail: "速度・省メモリ重視 · 約0.9 GB")
+            }
+            .disabled(saving)
+
+            if setup.memory != .sufficient {
+                Label {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(setup.memory == .veryLimited
+                             ? String(localized: "メモリに余裕がありません。600Mでもモデルを起動できない場合があります。")
+                             : String(localized: "2Bを動かすにはメモリに余裕がありません。600Mを推奨します。"))
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let total = setup.totalBytes, let available = setup.availableBytes {
+                            Text("搭載メモリ \(memorySize(total)) · 現在利用可能な目安 \(memorySize(available))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+                .font(.callout)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
+            }
+
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red)
+            }
+
+            HStack(alignment: .center, spacing: 12) {
+                Text("あとから設定で変更できます。モデルは必要になったときにダウンロードします。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button(saving ? String(localized: "保存中…") : String(localized: "はじめる")) {
+                    saving = true
+                    error = nil
+                    Task {
+                        defer { saving = false }
+                        do { try await complete(selection) }
+                        catch { self.error = error.localizedDescription }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(NameliaTheme.accent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(saving)
+            }
+        }
+        .padding(23)
+        .frame(width: 490)
+    }
+
+    private func memorySize(_ bytes: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .memory
+        formatter.allowedUnits = .useGB
+        return formatter.string(fromByteCount: bytes)
+    }
+
+    private func model(_ mode: String, title: String, detail: LocalizedStringKey) -> some View {
+        let selected = selection == mode
+        return Button {
+            selection = mode
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(selected ? NameliaTheme.accent : Color.secondary)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.headline)
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if setup.suggested == mode {
+                    Text("推奨")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(NameliaTheme.accent)
+                }
+            }
+            .padding(11)
+            .contentShape(Rectangle())
+            .background((selected ? NameliaTheme.accent.opacity(0.072) : Color.primary.opacity(0.035)),
+                        in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(selected ? NameliaTheme.accent : Color.primary.opacity(0.12)))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

@@ -11,14 +11,18 @@ TARGET="${TARGET:-x86_64-pc-windows-gnu}"
 OUT=dist/Namelia-Windows-x64
 RELEASE_DIR="${CARGO_TARGET_DIR:-target}/$TARGET/release"
 ADAPTER="${NAMELIA_450M_OCR_ADAPTER:-packaging/models/namelia-450m-ocr-role-lora.gguf}"
+DECISION_ADAPTER="${NAMELIA_D1_JA_VISUAL_ADAPTER:-packaging/models/namelia-d1-ja-visual-lora.gguf}"
 test -f "$ADAPTER"
-cargo build --release --target "$TARGET" --features gui --bins
+test -f "$DECISION_ADAPTER"
+cargo build --locked --release --target "$TARGET" --features gui --bin namelia-gui
+cargo build --locked --release --target "$TARGET" --no-default-features --bin namelia
 rm -rf "$OUT" && mkdir -p "$OUT/llama" dist/cache
 cp "$RELEASE_DIR/namelia-gui.exe" "$OUT/Namelia.exe"
 cp "$RELEASE_DIR/namelia.exe" "$OUT/namelia-cli.exe"
 
-# Bundle the trained OCR-role adapter next to the Windows executables.
+# Bundle the trained adapters next to the Windows executables.
 cp "$ADAPTER" "$OUT/namelia-450m-ocr-role-lora.gguf"
+cp "$DECISION_ADAPTER" "$OUT/namelia-d1-ja-visual-lora.gguf"
 cp packaging/models/LFM-OPEN-LICENSE.txt "$OUT/LFM-OPEN-LICENSE.txt"
 ZIP="dist/cache/llama-$LLAMA_TAG-bin-win-cpu-x64.zip"
 [ -f "$ZIP" ] || curl -fL -o "$ZIP" "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG/llama-$LLAMA_TAG-bin-win-cpu-x64.zip"
@@ -31,5 +35,5 @@ cp packaging/README-Windows.txt "$OUT/README.txt"
 cp LICENSE "$OUT/LICENSE.txt"
 python3 scripts/package-update.py --mark-windows "$OUT"
 rm -f dist/Namelia-Windows-x64.zip
-(cd dist && zip -qr Namelia-Windows-x64.zip Namelia-Windows-x64)
+(cd dist && zip -q -9 -r Namelia-Windows-x64.zip Namelia-Windows-x64)
 ls -la dist/Namelia-Windows-x64.zip

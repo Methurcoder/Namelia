@@ -16,6 +16,13 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 
+mod extra;
+mod appearance;
+mod continuation;
+
+pub(crate) use continuation::{VisualCursor, VisualPlan, VisualSearches};
+use continuation::VisualJudge;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Hit {
     pub path: String,
@@ -25,6 +32,8 @@ pub struct Hit {
     pub kind: String,
     pub date: Option<String>,
     pub weak: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
@@ -93,6 +102,27 @@ pub struct SearchScope {
     pub media: Option<SearchMedia>,
     #[serde(default)]
     pub include_folders: bool,
+    #[serde(default)]
+    pub include_files: bool,
+    #[serde(default)]
+    pub include_other_extensions: bool,
+}
+
+#[cfg(any(feature = "gui", test))]
+pub(crate) fn suggested_search_expansion(query: &str, media: Option<SearchMedia>) -> (bool, bool) {
+    extra::expansion_intent(query, media.is_some())
+}
+
+#[cfg(any(feature = "gui", test))]
+pub(crate) fn configured_other_extensions_apply(query: &str, media: Option<SearchMedia>, include_files: bool) -> bool {
+    let normalized = match_text(query);
+    let text_target = text_query(&normalized);
+    let subject = if text_target.is_none() { folder_query_subject(&normalized) } else { None };
+    default_extras_allowed(media, include_files, text_target, kind_hint(subject.unwrap_or(query)))
+}
+
+fn default_extras_allowed(media: Option<SearchMedia>, include_files: bool, text_target: Option<(&str, Option<Kind>)>, hint: Option<Kind>) -> bool {
+    include_files || (media.is_none() && text_target.map_or(hint, |(_, kind)| kind).is_none())
 }
 
 fn norm(s: &str) -> String {
@@ -413,6 +443,7 @@ fn folder_hits(
             kind: "folder".into(),
             date: None,
             weak: false,
+            snippet: None,
         });
     }
     out.sort_by(|a, b| {
@@ -451,15 +482,8 @@ fn parse_naming_meta(row: &FileRow) -> (Option<String>, Option<String>, String) 
     else {
         return (None, None, String::new());
     };
-    if ctx.blank {
-        return (None, None, String::new());
-    }
-    let key_ocr = if !ctx.ocr.is_empty() {
-        ctx.ocr.join(" ")
-    } else {
-        String::new()
-    };
-    if ctx.title_error.is_some() {
+    let key_ocr = ctx.ocr.join("\n");
+    if ctx.blank || ctx.title_error.is_some() {
         return (None, None, key_ocr);
     }
     let chosen = ctx.chosen.trim();
@@ -513,12 +537,9 @@ impl IndexedRow {
             Some("video") => Kind::Video,
             Some("document") => Kind::Document,
             Some("audio") => Kind::Audio,
-            Some(_) => return None,
+            Some(_) => Kind::Other,
             None => kind_from_ext(&row.path).unwrap_or_else(|| namer::kind_of(&row.path)),
         };
-        if !matches!(kind, Kind::Image | Kind::Video | Kind::Document | Kind::Audio) {
-            return None;
-        }
         let (title, category_tag, key_ocr) = parse_naming_meta(&row);
         let search_title = match (&title, &category_tag) {
             (Some(t), Some(tag)) => format!("{t} {tag}"),
@@ -534,15 +555,13 @@ impl IndexedRow {
             && (orig_stem.is_empty() || crate::fsutil::is_generic_name(&orig_stem));
         let name = row.path.file_name().unwrap_or_default().to_string_lossy();
         let lex_meta = norm(&format!("{name}\n{}\n{search_title}\n", row.original_name));
-        let lex_ocr = row.ocr_text.as_deref().filter(|s| !s.is_empty()).map(norm).unwrap_or_default();
+        let ocr = row.ocr_text.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&key_ocr);
+        let lex_ocr = norm(ocr);
         let match_name = match_text(&name);
         let match_stem = match_text(&stem);
         let match_original = match_text(&row.original_name);
         let match_title = match_text(&search_title);
-        let match_ocr = row.ocr_text.as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|o| o.lines().map(match_text).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n"))
-            .unwrap_or_default();
+        let match_ocr = ocr.lines().map(match_text).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n");
         Some(Self {
             id: row.id,
             path: row.path,
@@ -603,6 +622,7 @@ impl Cand {
             kind: self.entry.kind.as_str().into(),
             date: self.entry.capture_date.clone(),
             weak,
+            snippet: None,
         }
     }
 }
@@ -643,10 +663,10 @@ pub fn search_cached(
     limit: usize,
     scope: &SearchScope,
 ) -> Result<Vec<Hit>> {
-    search_cached_streaming(cfg, model, semantic, db, query, limit, scope, &AtomicBool::new(false), |_| {})
+    search_cached_streaming(cfg, model, semantic, db, query, limit, scope, &AtomicBool::new(false), None, |_| {})
 }
 
-pub fn search_cached_streaming<F: FnMut(SearchUpdate)>(
+pub(crate) fn search_cached_streaming<F: FnMut(SearchUpdate)>(
     cfg: &Config,
     model: &ModelManager,
     semantic: &Arc<SemanticIndex>,
@@ -655,13 +675,14 @@ pub fn search_cached_streaming<F: FnMut(SearchUpdate)>(
     limit: usize,
     scope: &SearchScope,
     cancel: &AtomicBool,
+    plan: Option<&mut Option<VisualPlan>>,
     on_update: F,
 ) -> Result<Vec<Hit>> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(vec![]);
     }
     let corpus = semantic.load_corpus(db)?;
-    search_corpus_streaming(cfg, model, semantic, db, &corpus, query, limit, scope, cancel, on_update)
+    search_corpus_streaming(cfg, model, semantic, db, &corpus, query, limit, scope, cancel, plan, on_update)
 }
 
 fn prune_dead_head(cands: &mut Vec<Cand>, need: usize) {
@@ -722,7 +743,7 @@ pub fn search_streaming<F: FnMut(SearchUpdate)>(
         return Ok(vec![]);
     }
     let corpus: Vec<Arc<IndexedRow>> = rows.into_iter().filter_map(IndexedRow::from_row).map(Arc::new).collect();
-    search_corpus_streaming(cfg, model, semantic, db, &corpus, query, limit, scope, cancel, on_update)
+    search_corpus_streaming(cfg, model, semantic, db, &corpus, query, limit, scope, cancel, None, on_update)
 }
 
 fn search_corpus_streaming<F: FnMut(SearchUpdate)>(
@@ -735,6 +756,7 @@ fn search_corpus_streaming<F: FnMut(SearchUpdate)>(
     limit: usize,
     scope: &SearchScope,
     cancel: &AtomicBool,
+    plan: Option<&mut Option<VisualPlan>>,
     on_update: F,
 ) -> Result<Vec<Hit>> {
     if cancel.load(Ordering::Relaxed) {
@@ -763,11 +785,13 @@ fn search_corpus_streaming<F: FnMut(SearchUpdate)>(
     let hybrid = cfg.search_semantic;
     let exact_min_ok = !effective_norm.is_empty()
         && effective_norm.chars().count() >= if effective_norm.is_ascii() { 3 } else { 2 };
-    let filter_kind = scope_kind.or(match text_target {
+    let filter_kind = (!scope.include_files).then(|| scope_kind.or(match text_target {
         Some((_, kind)) => kind,
         None if !hybrid || hint.is_some_and(visual_kind) => hint,
         None => None,
-    });
+    })).flatten();
+    let include_extras = scope.include_other_extensions
+        || (cfg.search_other_extensions && default_extras_allowed(scope.media, scope.include_files, text_target, hint));
     let codes = if hybrid && text_target.is_none() { reference_codes(effective_norm) } else { Vec::new() };
     let subject = hint.filter(|kind| visual_kind(*kind)).and_then(|_| visual_subject(effective_norm));
     let lex_query = LexicalQuery::new(text_target.map(|(phrase, _)| phrase).or(subject).unwrap_or(effective_query));
@@ -775,7 +799,7 @@ fn search_corpus_streaming<F: FnMut(SearchUpdate)>(
     let mut parent_canon_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
     let in_scope: Vec<&Arc<IndexedRow>> = corpus
         .iter()
-        .filter(|entry| filter_kind.is_none_or(|h| h == entry.kind))
+        .filter(|entry| if entry.kind == Kind::Other { include_extras } else { filter_kind.is_none_or(|h| h == entry.kind) })
         .filter(|entry| match &folder {
             Some(folder) => {
                 if entry.path.starts_with(folder) || raw_folder.is_some_and(|rf| entry.path.starts_with(rf)) {
@@ -792,6 +816,8 @@ fn search_corpus_streaming<F: FnMut(SearchUpdate)>(
             None => true,
         })
         .collect();
+    let (in_scope, extra_entries): (Vec<_>, Vec<_>) = in_scope.into_iter()
+        .partition(|entry| entry.kind != Kind::Other);
     let initial_folders = if include_folders && text_target.is_none() {
         folder_hits(
             &in_scope,
@@ -835,24 +861,41 @@ fn search_corpus_streaming<F: FnMut(SearchUpdate)>(
             Some(cand)
         })
         .collect();
-    if limit == 0 || cancel.load(Ordering::Relaxed) || (cands.is_empty() && initial_folders.is_empty()) {
+    if limit == 0 || cancel.load(Ordering::Relaxed) || (cands.is_empty() && initial_folders.is_empty() && extra_entries.is_empty()) {
         return Ok(vec![]);
-    }
-    if cands.is_empty() {
-        let mut out = initial_folders;
-        out.truncate(limit);
-        return Ok(out);
     }
     // Index likely matches first; ties use the same recency as the legacy path.
     cands.sort_by(|a, b| b.exact.cmp(&a.exact).then(b.lex.total_cmp(&a.lex)).then(b.entry.id.cmp(&a.entry.id)));
-    let mut emitter = ProgressEmitter::new(on_update).with_folders(initial_folders, limit, folder_intent);
-    let file_hits = if let Some((phrase, _)) = text_target {
+    let folders_first = folder_intent && !scope.include_files;
+    let mut emitter = ProgressEmitter::new(on_update).with_folders(initial_folders, limit, folders_first);
+    let had_candidates = !cands.is_empty();
+    let appearance_query = if cfg.search_use_images && text_target.is_none() && filter_kind.is_none_or(visual_kind) {
+        appearance::Appearance::from_query(effective_norm)
+    } else {
+        None
+    };
+    let file_hits = if !had_candidates {
+        vec![]
+    } else if let Some(appearance) = appearance_query {
+        let budget = cfg.search_rerank_top.clamp(10, 200);
+        let checks = appearance::candidates(&cands, budget);
+        let hits = appearance.search(cfg, model, &cands, &checks, limit, cancel, &mut emitter);
+        if let Some(plan) = plan.filter(|_| !cancel.load(Ordering::Relaxed)) {
+            *plan = VisualPlan::capture(&cands, &checks, VisualJudge::Appearance(appearance));
+        }
+        hits
+    } else if let Some((phrase, _)) = text_target {
         search_written_text(cfg, cands, phrase, limit, cancel, &mut emitter)
     } else if hybrid {
-        hybrid_search(cfg, model, semantic, db, cands, effective_query, limit, hint, subject.is_some(), cancel, &mut emitter)
+        hybrid_search(cfg, model, semantic, db, cands, effective_query, limit, hint, subject.is_some(), cancel, plan, &mut emitter)
     } else {
         let cap = cfg.search_rerank_top.max(limit);
         prune_dead_head(&mut cands, cap);
+        if let Some(plan) = plan.filter(|_| cfg.search_use_images && subject.is_some() && cands.len() > cap) {
+            *plan = VisualPlan::capture(&cands[cap..], &[], VisualJudge::General {
+                query: effective_query.to_owned(), accept: visual_accept(cfg, effective_query),
+            });
+        }
         cands.truncate(cap);
         if cands.is_empty() {
             vec![]
@@ -860,6 +903,27 @@ fn search_corpus_streaming<F: FnMut(SearchUpdate)>(
             legacy_rerank(cfg, model, &cands, effective_query, limit, cancel, &mut emitter)?
         }
     };
+    let file_hits = if extra_entries.is_empty() || cancel.load(Ordering::Relaxed) {
+        file_hits
+    } else {
+        let extra_query = extra::ExtraQuery::new(text_target.map_or(query, |(phrase, _)| phrase));
+        let mut started = false;
+        let extra_hits = extra_query.search(extra_entries.into_iter().map(Arc::as_ref), &file_hits, limit, cancel, |hits, done, total| {
+            if !started || emitter.is_due() {
+                emitter.emit(SearchUpdate {
+                    hits: extra::merge(file_hits.clone(), hits, limit),
+                    stage: "追加ファイルを検索中…".into(),
+                    done,
+                    total,
+                }, !started);
+                started = true;
+            }
+        });
+        extra::merge(file_hits, &extra_hits, limit)
+    };
+    if !had_candidates {
+        return Ok(merge_folder_hits(file_hits, emitter.folder_hits, limit, folders_first));
+    }
     if include_folders && text_target.is_none() && !cancel.load(Ordering::Relaxed) {
         let folders = folder_hits(
             &in_scope,
@@ -872,7 +936,7 @@ fn search_corpus_streaming<F: FnMut(SearchUpdate)>(
             &watch_roots,
             scope.include_folders,
         );
-        return Ok(merge_folder_hits(file_hits, folders, limit, folder_intent));
+        return Ok(merge_folder_hits(file_hits, folders, limit, folders_first));
     }
     Ok(file_hits)
 }
@@ -945,11 +1009,10 @@ fn search_written_text<F: FnMut(SearchUpdate)>(
         if cancel.load(Ordering::Relaxed) {
             return matches;
         }
-        if cfg.store_ocr_text && cand.entry.ocr_text.is_some() {
-            if cand.entry.match_ocr.lines().any(|line| contains_phrase(line, phrase)) && cand.is_live() {
-                matches.push(cand.hit(0.95, false));
-            }
-        } else if unchecked.len() < 5 && cand.is_live() {
+        if cfg.store_ocr_text && cand.entry.match_ocr.lines().any(|line| contains_phrase(line, phrase)) && cand.is_live() {
+            matches.push(cand.hit(0.95, false));
+        } else if (!cfg.store_ocr_text || cand.entry.ocr_text.as_ref().is_none_or(|text| text.trim().is_empty()))
+            && unchecked.len() < 5 && cand.is_live() {
             unchecked.push(cand);
         }
         if matches.len() == limit {
@@ -1017,6 +1080,7 @@ fn build_legacy_hits(
                 kind: c.entry.kind.as_str().into(),
                 date: c.entry.capture_date.clone(),
                 weak: score < 0.50,
+                snippet: None,
             })
         })
         .collect();
@@ -1097,24 +1161,33 @@ fn legacy_rerank<F: FnMut(SearchUpdate)>(
 
 // Compact dates and separators in filenames without turning part numbers into substring matches.
 fn match_text(text: &str) -> String {
-    let text: String = text.nfkc().flat_map(char::to_lowercase)
+    normalize_match_text(text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_match_text(text: &str) -> String {
+    text.nfkc().flat_map(char::to_lowercase)
         .map(|c| match c {
             '_' => ' ',
             '‐' | '‑' | '–' | '−' => '-',
             _ => c,
-        }).collect();
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+        }).collect()
 }
 
 fn contains_phrase(text: &str, query: &str) -> bool {
+    phrase_index(text, query, true, true).is_some()
+}
+
+fn phrase_index(text: &str, query: &str, left_end: bool, right_end: bool) -> Option<usize> {
     if query.is_empty() {
-        return false;
+        return None;
     }
     let left_ascii = query.starts_with(|c: char| c.is_ascii_alphanumeric());
     let right_ascii = query.ends_with(|c: char| c.is_ascii_alphanumeric());
-    text.match_indices(query).any(|(i, matched)| {
-        (!left_ascii || !text[..i].ends_with(|c: char| c.is_ascii_alphanumeric()))
-            && (!right_ascii || !text[i + matched.len()..].starts_with(|c: char| c.is_ascii_alphanumeric()))
+    text.match_indices(query).find_map(|(i, matched)| {
+        let end = i + matched.len();
+        let left = if i == 0 { left_end } else { !text[..i].ends_with(|c: char| c.is_ascii_alphanumeric()) };
+        let right = if end == text.len() { right_end } else { !text[end..].starts_with(|c: char| c.is_ascii_alphanumeric()) };
+        ((!left_ascii || left) && (!right_ascii || right)).then_some(i)
     })
 }
 
@@ -1142,11 +1215,55 @@ struct CachedCorpus {
     rows: Arc<Vec<Arc<IndexedRow>>>,
 }
 
+/// SQLite retains the original vectors. Quantization applies only to the in-memory search cache.
+const EMBEDDING_DIM: usize = 384;
+const VECTOR_BLOCK: usize = 16;
+
+struct CachedVector {
+    values: [i8; EMBEDDING_DIM],
+    scales: [f32; EMBEDDING_DIM / VECTOR_BLOCK],
+}
+
+impl CachedVector {
+    fn new(vector: &[f32]) -> Option<Box<Self>> {
+        let vector: &[f32; EMBEDDING_DIM] = vector.try_into().ok()?;
+        if vector.iter().any(|value| !value.is_finite()) {
+            return None;
+        }
+        let mut result = Box::new(Self {
+            values: [0; EMBEDDING_DIM],
+            scales: [0.0; EMBEDDING_DIM / VECTOR_BLOCK],
+        });
+        for ((source, values), scale) in vector.chunks_exact(VECTOR_BLOCK)
+            .zip(result.values.chunks_exact_mut(VECTOR_BLOCK)).zip(&mut result.scales)
+        {
+            let peak = source.iter().map(|value| value.abs()).fold(0.0, f32::max);
+            if peak > 0.0 {
+                *scale = peak / 127.0;
+                for (value, source) in values.iter_mut().zip(source) {
+                    *value = ((source / peak) * 127.0).round() as i8;
+                }
+            }
+        }
+        Some(result)
+    }
+
+    fn dot(&self, query: &[f32]) -> f32 {
+        query.chunks(VECTOR_BLOCK).zip(self.values.chunks_exact(VECTOR_BLOCK))
+            .zip(&self.scales)
+            .map(|((query, values), scale)| {
+                query.iter().zip(values).map(|(query, value)| query * f32::from(*value))
+                    .sum::<f32>() * scale
+            }).sum()
+    }
+}
+
 pub struct SemanticIndex {
     model: ModelManager,
-    cache: RwLock<Option<HashMap<i64, ([u8; 32], Vec<f32>)>>>,
-    corpus: RwLock<Option<CachedCorpus>>,
+    cache: RwLock<Option<HashMap<i64, ([u8; 32], Box<CachedVector>)>>>,
+    corpus: Mutex<Option<CachedCorpus>>,
     backfill_running: AtomicBool,
+    model_generation: AtomicUsize,
     stopping: AtomicBool,
     last_failure: Mutex<Option<Instant>>,
 }
@@ -1156,32 +1273,52 @@ impl SemanticIndex {
         Self {
             model: ModelManager::for_embeddings(),
             cache: RwLock::new(None),
-            corpus: RwLock::new(None),
+            corpus: Mutex::new(None),
             backfill_running: AtomicBool::new(false),
+            model_generation: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
             last_failure: Mutex::new(None),
         }
     }
 
     fn load_corpus(&self, db: &Mutex<Db>) -> Result<Arc<Vec<Arc<IndexedRow>>>> {
-        let raw_rows = {
-            let db_guard = db.lock().unwrap();
-            let stamp = db_guard.files_stamp()?;
-            if let Some(cached) = self.corpus.read().unwrap().as_ref() {
-                if cached.stamp == stamp {
-                    return Ok(Arc::clone(&cached.rows));
+        // Serialize publishers so a slow rebuild cannot replace a newer snapshot.
+        let mut cache = self.corpus.lock().unwrap();
+        let db_guard = db.lock().unwrap();
+        let stamp = db_guard.files_stamp()?;
+        if let Some(cached) = cache.as_ref() {
+            if cached.stamp == stamp {
+                return Ok(Arc::clone(&cached.rows));
+            }
+            if cached.stamp.1 == stamp.1 {
+                if let Some(ids) = db_guard.changed_file_ids(cached.stamp.0) {
+                    let changed = ids.into_iter().map(|id| Ok((id, db_guard.by_id(id)?)))
+                        .collect::<Result<Vec<_>>>()?;
+                    if db_guard.files_stamp()? == stamp {
+                        drop(db_guard);
+                        let mut rows = cached.rows.as_ref().clone();
+                        for (id, raw) in changed {
+                            let row = raw.and_then(IndexedRow::from_row).map(Arc::new);
+                            match (rows.binary_search_by_key(&id, |entry| entry.id), row) {
+                                (Ok(i), Some(row)) => rows[i] = row,
+                                (Ok(i), None) => { rows.remove(i); }
+                                (Err(i), Some(row)) => rows.insert(i, row),
+                                (Err(_), None) => {}
+                            }
+                        }
+                        let rows = Arc::new(rows);
+                        *cache = Some(CachedCorpus { stamp, rows: Arc::clone(&rows) });
+                        return Ok(rows);
+                    }
                 }
             }
-            (stamp, db_guard.all_files()?)
-        };
-        let (stamp, raw_rows) = raw_rows;
-        let rows: Arc<Vec<Arc<IndexedRow>>> = Arc::new(
-            raw_rows.into_iter().filter_map(IndexedRow::from_row).map(Arc::new).collect(),
-        );
-        *self.corpus.write().unwrap() = Some(CachedCorpus {
-            stamp,
-            rows: Arc::clone(&rows),
-        });
+        }
+
+        let stamp = db_guard.files_stamp()?;
+        let raw_rows = db_guard.all_files()?;
+        drop(db_guard);
+        let rows = Arc::new(raw_rows.into_iter().filter_map(IndexedRow::from_row).map(Arc::new).collect());
+        *cache = Some(CachedCorpus { stamp, rows: Arc::clone(&rows) });
         Ok(rows)
     }
 
@@ -1189,7 +1326,12 @@ impl SemanticIndex {
         if self.cache.read().unwrap().is_some() {
             return Ok(());
         }
-        let vectors = db.lock().unwrap().search_vectors()?;
+        let mut vectors = HashMap::new();
+        db.lock().unwrap().visit_search_vectors(|id, key, vector| {
+            if let Some(vector) = CachedVector::new(&vector) {
+                vectors.insert(id, (key, vector));
+            }
+        })?;
         let mut guard = self.cache.write().unwrap();
         if guard.is_none() {
             *guard = Some(vectors);
@@ -1209,9 +1351,15 @@ impl SemanticIndex {
         self.model.is_loading()
     }
 
-    pub fn shutdown(&self) {
-        self.stopping.store(true, Ordering::Relaxed);
+    pub fn reload_model(&self) {
+        self.model_generation.fetch_add(1, Ordering::AcqRel);
         self.model.shutdown();
+        *self.last_failure.lock().unwrap() = None;
+    }
+
+    pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.model.close();
     }
 
     fn embed(&self, cfg: &Config, texts: &[String]) -> Result<Vec<Vec<f32>>> {
@@ -1227,7 +1375,7 @@ impl SemanticIndex {
         Ok(docs.iter().zip(vectors).map(|(doc, v)| (doc.id, doc.key, v)).collect())
     }
 
-    fn backfill(self: &Arc<Self>, cfg: &Config, pending: Vec<Document>) {
+    fn backfill(self: &Arc<Self>, cfg: &Config, pending: Vec<Document>, generation: usize) {
         if pending.is_empty() || self.backfill_running.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1237,14 +1385,19 @@ impl SemanticIndex {
             let result = (|| -> Result<()> {
                 let mut db = Db::open(&crate::config::db_path())?;
                 for docs in pending.chunks(INDEX_BATCH) {
-                    if index.stopping.load(Ordering::Relaxed) {
+                    if index.stopping.load(Ordering::Acquire) || index.model_generation.load(Ordering::Acquire) != generation {
                         break;
                     }
                     let updates = index.batch(&cfg, docs)?;
+                    if index.model_generation.load(Ordering::Acquire) != generation {
+                        break;
+                    }
                     db.save_search_vectors(&updates)?;
                     if let Some(map) = index.cache.write().unwrap().as_mut() {
                         for (id, key, vector) in updates {
-                            map.insert(id, (key, vector));
+                            if let Some(vector) = CachedVector::new(&vector) {
+                                map.insert(id, (key, vector));
+                            }
                         }
                     }
                 }
@@ -1270,6 +1423,7 @@ impl SemanticIndex {
         cancel: &AtomicBool,
         mut on_batch: impl FnMut(&[Cand], usize, usize),
     ) -> Result<usize> {
+        let generation = self.model_generation.load(Ordering::Acquire);
         if self.last_failure.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
             anyhow::bail!("embedding server is retrying after a recent failure");
         }
@@ -1288,7 +1442,10 @@ impl SemanticIndex {
         let query_vector = match self.embed(cfg, &[query_text]) {
             Ok(mut rows) => rows.remove(0),
             Err(error) => {
-                *self.last_failure.lock().unwrap() = Some(Instant::now());
+                let mut last_failure = self.last_failure.lock().unwrap();
+                if self.model_generation.load(Ordering::Acquire) == generation {
+                    *last_failure = Some(Instant::now());
+                }
                 return Err(error);
             }
         };
@@ -1335,17 +1492,22 @@ impl SemanticIndex {
         let mut indexed = 0;
         let prefetch = pending.len();
         for docs in pending.chunks(INDEX_BATCH) {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) || self.model_generation.load(Ordering::Acquire) != generation {
                 break;
             }
             let updates = self.batch(cfg, docs)?;
+            if self.model_generation.load(Ordering::Acquire) != generation {
+                break;
+            }
             db.lock().unwrap().save_search_vectors(&updates)?;
             indexed += updates.len();
             {
                 let mut guard = self.cache.write().unwrap();
                 if let Some(vectors) = guard.as_mut() {
                     for (id, key, vector) in updates {
-                        vectors.insert(id, (key, vector));
+                        if let Some(vector) = CachedVector::new(&vector) {
+                            vectors.insert(id, (key, vector));
+                        }
                     }
                 }
             }
@@ -1356,8 +1518,8 @@ impl SemanticIndex {
                 on_batch(cands, indexed, prefetch);
             }
         }
-        if !cancel.load(Ordering::Relaxed) {
-            self.backfill(cfg, deferred);
+        if !cancel.load(Ordering::Relaxed) && self.model_generation.load(Ordering::Acquire) == generation {
+            self.backfill(cfg, deferred, generation);
         }
 
         let guard = self.cache.read().unwrap();
@@ -1369,14 +1531,14 @@ impl SemanticIndex {
 fn apply_similarities(
     cands: &mut [Cand],
     keys: &[Option<[u8; 32]>],
-    vectors: &HashMap<i64, ([u8; 32], Vec<f32>)>,
+    vectors: &HashMap<i64, ([u8; 32], Box<CachedVector>)>,
     query_vector: &[f32],
 ) {
     for (cand, key) in cands.iter_mut().zip(keys) {
         if cand.similarity.is_none() {
             if let Some(key) = key {
                 if let Some((_, vector)) = vectors.get(&cand.entry.id).filter(|(k, _)| k == key) {
-                    cand.similarity = Some(query_vector.iter().zip(vector).map(|(a, b)| a * b).sum());
+                    cand.similarity = Some(vector.dot(query_vector));
                 }
             }
         }
@@ -1567,13 +1729,11 @@ fn score_hybrid_cands(cands: &mut [Cand], hint: Option<Kind>) {
     }
 }
 
-fn apply_d1_scores(cands: &mut [Cand], models: &[Option<f32>]) {
-    for (cand, model) in cands.iter_mut().zip(models) {
-        if let Some(m) = model {
-            cand.model = Some(*m);
-            let weight = if cand.visual { 0.65 } else { 0.25 };
-            cand.score = (1.0 - weight) * cand.score + weight * *m;
-        }
+fn apply_d1_score(cand: &mut Cand, model: Option<f32>) {
+    if let Some(m) = model {
+        cand.model = Some(m);
+        let weight = if cand.visual { 0.65 } else { 0.25 };
+        cand.score = (1.0 - weight) * cand.score + weight * m;
     }
 }
 
@@ -1588,9 +1748,16 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
     hint: Option<Kind>,
     visual_subject: bool,
     cancel: &AtomicBool,
+    plan: Option<&mut Option<VisualPlan>>,
     emitter: &mut ProgressEmitter<F>,
 ) -> Vec<Hit> {
     let require_visual = cfg.search_use_images && visual_subject;
+    let visual_accept = require_visual.then(|| visual_accept(cfg, query));
+    let make_plan = |slot: &mut Option<VisualPlan>, cands: &[Cand], checked: &[usize]| {
+        if let Some(accept) = visual_accept.filter(|_| !cancel.load(Ordering::Relaxed)) {
+            *slot = VisualPlan::capture(cands, checked, VisualJudge::General { query: query.to_owned(), accept });
+        }
+    };
     prune_dead_head(&mut cands, 2);
     if cands.is_empty() {
         return vec![];
@@ -1600,7 +1767,10 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
     let unique_exact_name = exact == 2 && cands.get(1).is_none_or(|c| c.exact < 2);
     if unique_exact_name || (count == 1 && exact > 0) {
         trace_search("exact", 0, 0, count);
-        return hybrid_hits(cands, limit, hint, require_visual);
+        if let Some(plan) = plan {
+            make_plan(plan, &cands, &[]);
+        }
+        return hybrid_hits_at(cands, limit, hint, visual_accept);
     }
 
     let preview: Vec<Hit> = cands.iter_mut()
@@ -1627,7 +1797,7 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
             .collect();
         score_hybrid_cands(&mut snap, hint);
         sort_ranked(&mut snap);
-        let hits = hybrid_hits(snap, limit, hint, require_visual);
+        let hits = hybrid_hits_at(snap, limit, hint, visual_accept);
         emitter.emit(SearchUpdate { hits, stage: format!("検索インデックスを作成中… ({done}/{total})"), done, total }, false);
     }) {
         Ok(count) => ("hybrid", count),
@@ -1642,7 +1812,7 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
     score_hybrid_cands(&mut cands, hint);
     sort_ranked(&mut cands);
     if cancel.load(Ordering::Relaxed) {
-        return hybrid_hits(cands, limit, hint, require_visual);
+        return hybrid_hits_at(cands, limit, hint, visual_accept);
     }
     prune_dead_head(&mut cands, 5);
     if cands.is_empty() {
@@ -1654,12 +1824,21 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
     let unique_phrase = first.exact > cands.get(1).map_or(0, |c| c.exact);
     let semantic_confident = first.similarity.unwrap_or(0.0) >= 0.83 && separation >= 0.08
         && (!first.visual || first.lex >= 0.75);
-    let d1_checks = if unique_phrase || semantic_confident { 0 } else { cands.len().min(5) };
+    let checks: Vec<_> = if unique_phrase || semantic_confident {
+        Vec::new()
+    } else if require_visual && cands.iter().any(|cand| cand.visual) {
+        // Unnamed photos can lack any searchable text. Use the configured visual
+        // budget and sample across folders instead of trusting the first five metadata matches.
+        appearance::candidates(&cands, cfg.search_rerank_top.clamp(10, 200))
+    } else {
+        (0..cands.len().min(5)).collect()
+    };
+    let d1_checks = checks.len();
 
     if d1_checks > 0 {
         let preview_len = cands.len().min(limit.max(d1_checks) + 16);
         let snap = cands[..preview_len].to_vec();
-        let pre_hits = hybrid_hits(snap, limit, hint, require_visual);
+        let pre_hits = hybrid_hits_at(snap, limit, hint, visual_accept);
         emitter.emit(SearchUpdate { hits: pre_hits, stage: format!("AIで候補を確認中… (0/{d1_checks})"), done: 0, total: d1_checks }, true);
 
         let mut models = vec![None; d1_checks];
@@ -1668,7 +1847,8 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
         let mut done = 0usize;
         std::thread::scope(|s| {
             let (tx, rx) = std::sync::mpsc::channel();
-            let head = &cands[..d1_checks];
+            let cands = &cands;
+            let checks = &checks;
             for _ in 0..workers {
                 let tx = tx.clone();
                 let next = &next;
@@ -1676,34 +1856,76 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let idx = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(cand) = head.get(idx) else { break };
-                    let score = judge(cfg, d1, cand, query, cancel).ok().flatten().map(|v| v.clamp(0.0, 1.0));
-                    let _ = tx.send((idx, score));
+                    let slot = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(&idx) = checks.get(slot) else { break };
+                    let score = judge(cfg, d1, &cands[idx], query, cancel).ok().flatten().map(|v| v.clamp(0.0, 1.0));
+                    if tx.send((slot, score)).is_err() {
+                        break;
+                    }
                 });
             }
             drop(tx);
-            for (idx, score) in rx {
-                models[idx] = score;
+            for (slot, score) in rx {
+                models[slot] = score;
                 done += 1;
                 if !cancel.load(Ordering::Relaxed) && emitter.is_due() && done < d1_checks {
                     let mut snap = cands[..preview_len].to_vec();
-                    apply_d1_scores(&mut snap[..d1_checks], &models);
+                    for (&idx, &model) in checks.iter().zip(&models) {
+                        if idx < preview_len {
+                            apply_d1_score(&mut snap[idx], model);
+                        } else if model.is_some() {
+                            let mut cand = cands[idx].clone();
+                            apply_d1_score(&mut cand, model);
+                            snap.push(cand);
+                        }
+                    }
                     sort_ranked(&mut snap);
-                    let hits = hybrid_hits(snap, limit, hint, require_visual);
+                    let hits = hybrid_hits_at(snap, limit, hint, visual_accept);
                     emitter.emit(SearchUpdate { hits, stage: format!("AIで候補を確認中… ({done}/{d1_checks})"), done, total: d1_checks }, false);
                 }
             }
         });
-        apply_d1_scores(&mut cands[..d1_checks], &models);
+        for (&idx, model) in checks.iter().zip(models) {
+            apply_d1_score(&mut cands[idx], model);
+        }
     }
 
+    if let Some(plan) = plan {
+        make_plan(plan, &cands, &checks);
+    }
     sort_ranked(&mut cands);
     trace_search(backend, indexed, d1_checks, count);
-    hybrid_hits(cands, limit, hint, require_visual)
+    hybrid_hits_at(cands, limit, hint, visual_accept)
 }
 
-fn hybrid_hits(mut cands: Vec<Cand>, limit: usize, hint: Option<Kind>, require_visual: bool) -> Vec<Hit> {
+const VISUAL_D1_ACCEPT: f32 = 0.93;
+/// Namelia's Japanese visual adapter ranks Japanese image questions far better than base d1, but answers
+/// them less emphatically, so its matches need a lower bar. With the adapter one question is enough (a second,
+/// statement-form check did not help on held-out dev images). Chosen on those dev images, not the benchmark.
+const VISUAL_D1_ACCEPT_ADAPTED: f32 = 0.47;
+
+/// True when a Japanese visual query is judged by d1 with Namelia's Japanese visual adapter.
+fn adapted_japanese_visual(cfg: &Config, query: &str) -> bool {
+    match_text(query).chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}')) && cfg.decision_adapter().is_some()
+}
+
+/// d1 score a candidate needs to be shown for a query that asks for something visible.
+fn visual_accept(cfg: &Config, query: &str) -> f32 {
+    if adapted_japanese_visual(cfg, query) {
+        VISUAL_D1_ACCEPT_ADAPTED
+    } else {
+        VISUAL_D1_ACCEPT
+    }
+}
+
+#[cfg(test)]
+fn hybrid_hits(cands: Vec<Cand>, limit: usize, hint: Option<Kind>, require_visual: bool) -> Vec<Hit> {
+    hybrid_hits_at(cands, limit, hint, require_visual.then_some(VISUAL_D1_ACCEPT))
+}
+
+/// `visual_accept` is set when the query asks for something visible: visual candidates then need that d1 score.
+fn hybrid_hits_at(mut cands: Vec<Cand>, limit: usize, hint: Option<Kind>, visual_accept: Option<f32>) -> Vec<Hit> {
+    let require_visual = visual_accept.is_some();
     prune_dead_head(&mut cands, 1);
     if cands.is_empty() {
         return vec![];
@@ -1733,13 +1955,19 @@ fn hybrid_hits(mut cands: Vec<Cand>, limit: usize, hint: Option<Kind>, require_v
         .filter_map(|(i, mut c)| {
             let d1_doubted = c.model.is_some_and(|m| m < 0.25);
             let corroborated = c.exact > 0 || c.lex >= 0.25 || c.similarity.is_some_and(|s| s >= 0.82);
-            let model_direct = c.model.is_some_and(|score| if corroborated { score >= 0.72 } else { score >= 0.88 });
+            let visual_bar = visual_accept.filter(|_| c.visual);
+            let model_direct = c.model.is_some_and(|score| {
+                if let Some(bar) = visual_bar { score >= bar }
+                else if corroborated { score >= 0.72 }
+                else { score >= 0.88 }
+            });
             let direct = c.exact > 0 || c.lex >= 0.75 || model_direct;
             let semantic = c.similarity.is_some_and(|s| s >= 0.835);
+            let confident = visual_bar.unwrap_or(0.93);
             let strong = c.exact > 0
                 || c.lex >= 0.75
                 || (semantic && !d1_doubted)
-                || (model_direct && (corroborated || c.model.is_some_and(|score| score >= 0.93)));
+                || (model_direct && (corroborated || c.model.is_some_and(|score| score >= confident)));
             let eligible_semantic = !(c.visual && (require_visual || c.model.is_some_and(|score| score < 0.45)));
             let keep = direct || (eligible_semantic && ((i == 0 && distinct_best) || semantic));
             if !keep || !c.is_live() {
@@ -1877,6 +2105,32 @@ fn judge(cfg: &Config, model: &ModelManager, cand: &Cand, query: &str, cancel: &
         if files.is_empty() {
             return Ok(None);
         }
+        let normalized = match_text(query);
+        if let Some(subject) = visual_subject(&normalized) {
+            let japanese = normalized.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}'));
+            let state = json!(format!("Media type: {}", kind.as_str()));
+            let ask = |question: String| -> Result<Option<f64>> {
+                let req = request(state.clone(), &files, vec![("m".into(), Q::Noul(question))]);
+                Ok(namer::with_image_fallback(cfg, model, &req)?.noul("m"))
+            };
+            if !japanese {
+                return Ok(ask(format!("Does this image show {subject}?"))?.map(|p| p as f32));
+            }
+            let media = if kind == Kind::Video { "映像" } else { "画像" };
+            let Some(first) = ask(format!("この{media}には「{subject}」が写っていますか？"))? else {
+                return Ok(None);
+            };
+            if adapted_japanese_visual(cfg, query) {
+                return Ok(Some(first as f32));
+            }
+            // A perfect confirmation could not lift this candidate over the acceptance
+            // threshold. Keep both checks for candidates that can also surface by metadata.
+            if cand.exact == 0 && cand.lex < 0.75 && (((first + 1.0) / 2.0) as f32) < visual_accept(cfg, query) {
+                return Ok(None);
+            }
+            return Ok(ask(format!("この{media}には「{subject}」が写っている。"))?
+                .map(|confirmation| ((first + confirmation) / 2.0) as f32));
+        }
         (format!("Media type: {}", kind.as_str()), format!(
             "Does the attached media visually depict what the search asks for: \"{query}\"? Words that merely mention the subject do not count as a depiction. / 実際に写っている内容は検索「{query}」に合いますか？文字で触れているだけの場合は「いいえ」。"
         ))
@@ -1900,7 +2154,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    fn image_row(dir: &Path, id: i64, name: &str, ocr: &str, title: Option<&str>) -> FileRow {
+    pub(super) fn image_row(dir: &Path, id: i64, name: &str, ocr: &str, title: Option<&str>) -> FileRow {
         let path = dir.join(name);
         std::fs::write(&path, []).unwrap();
         FileRow {
@@ -1911,6 +2165,26 @@ mod tests {
             }).unwrap()),
             analyzed_at: None, capture_date: None,
         }
+    }
+
+    #[test]
+    fn cached_vector_uses_local_scales_and_keeps_dot_product_close() {
+        let mut source = [0.0_f32; EMBEDDING_DIM];
+        source[0] = 0.6;
+        source[1] = -0.401;
+        source[VECTOR_BLOCK] = 0.0085;
+        source[VECTOR_BLOCK + 1] = 0.002;
+        let mut query = [0.0_f32; EMBEDDING_DIM];
+        query[..2].copy_from_slice(&[0.4, -0.3]);
+        query[VECTOR_BLOCK..VECTOR_BLOCK + 2].copy_from_slice(&[0.5, 0.125]);
+        let exact = query.iter().zip(source).map(|(a, b)| a * b).sum::<f32>();
+        let cached = CachedVector::new(&source).unwrap();
+        assert!((cached.dot(&query) - exact).abs() < 0.001);
+        assert_ne!(cached.values[VECTOR_BLOCK + 1], 0);
+        assert_eq!(CachedVector::new(&[0.0; EMBEDDING_DIM]).unwrap().dot(&query), 0.0);
+        assert!(CachedVector::new(&source[..EMBEDDING_DIM - 1]).is_none());
+        source[1] = f32::NAN;
+        assert!(CachedVector::new(&source).is_none());
     }
 
     #[test]
@@ -2024,6 +2298,34 @@ mod tests {
     }
 
     #[test]
+    fn explicit_visual_checks_require_a_high_model_score() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut uncertain = dummy_cand(dir.path(), 1, "IMG_0001.png", Kind::Image);
+        uncertain.model = Some(0.92);
+        uncertain.similarity = Some(0.83);
+
+        let mut confirmed = dummy_cand(dir.path(), 2, "IMG_0002.png", Kind::Image);
+        confirmed.model = Some(0.96);
+        let hits = hybrid_hits(vec![confirmed, uncertain], 10, Some(Kind::Image), true);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].path.ends_with("IMG_0002.png"));
+    }
+
+    #[test]
+    fn adapted_visual_bar_accepts_its_own_matches_as_strong_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut matched = dummy_cand(dir.path(), 1, "IMG_0001.png", Kind::Image);
+        matched.model = Some(VISUAL_D1_ACCEPT_ADAPTED + 0.03);
+        let mut doubtful = dummy_cand(dir.path(), 2, "IMG_0002.png", Kind::Image);
+        doubtful.model = Some(VISUAL_D1_ACCEPT_ADAPTED - 0.03);
+        doubtful.similarity = Some(0.83);
+        let hits = hybrid_hits_at(vec![matched, doubtful], 10, Some(Kind::Image), Some(VISUAL_D1_ACCEPT_ADAPTED));
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].path.ends_with("IMG_0001.png"));
+        assert!(!hits[0].weak);
+    }
+
+    #[test]
     fn uncorroborated_d1_score_below_88_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let mut fp = dummy_cand(dir.path(), 1, "7e6e0da6-d17d-476f-a0b9-19b11a392b9f.png", Kind::Image);
@@ -2108,6 +2410,34 @@ mod tests {
         let hits = search(&cfg, &model, &semantic, &db, vec![uuid_png, uuid_pdf, flect_video.clone()], "Flect", 10, &SearchScope::default()).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(Path::new(&hits[0].path), flect_video.path);
+    }
+
+    #[test]
+    fn legacy_blank_video_keeps_context_ocr_searchable_without_fallback_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Mutex::new(Db::open(&dir.path().join("blank-video.sqlite")).unwrap());
+        let semantic = Arc::new(SemanticIndex::new());
+        let model = ModelManager::new();
+        let cfg = Config { search_semantic: true, store_ocr_text: true, search_use_images: false, ..Config::default() };
+        let mut video = image_row(dir.path(), 1, "7e6e0da6-d17d-476f-a0b9-19b11a392b9f.mov", "", None);
+        video.kind = Some("video".into());
+        video.ocr_text = None;
+        video.naming_ctx = Some(serde_json::to_string(&namer::NamingCtx {
+            blank: true,
+            chosen: "Fallback title".into(),
+            kind: "video".into(),
+            ocr: vec!["Flect".into(), "右クリックで、ぜんぶ完結".into()],
+            ..Default::default()
+        }).unwrap());
+
+        let indexed = IndexedRow::from_row(video.clone()).unwrap();
+        assert!(indexed.title.is_none());
+        assert!(has_semantic_text(&cfg, &indexed));
+        for query in ["Flect", "text:Flect"] {
+            let hits = search(&cfg, &model, &semantic, &db, vec![video.clone()], query, 10, &SearchScope::default()).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(Path::new(&hits[0].path), video.path);
+        }
     }
 
     #[test]
@@ -2279,6 +2609,95 @@ mod tests {
     }
 
     #[test]
+    fn opt_in_log_search_reads_current_content_within_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let db = Mutex::new(Db::open(&dir.path().join("search.sqlite")).unwrap());
+        let semantic = Arc::new(SemanticIndex::new());
+        let model = ModelManager::new();
+        let mut cfg = Config::default();
+        let actual = dir.path().join("worker.log");
+        let followup = dir.path().join("previous.log");
+        let elsewhere = outside.path().join("worker.log");
+        std::fs::write(&actual, "allocator: out of memory\n").unwrap();
+        std::fs::write(&followup, "OOM prevention threshold\n").unwrap();
+        std::fs::write(&elsewhere, "allocator: out of memory\n").unwrap();
+        let rows: Vec<_> = [&actual, &followup, &elsewhere].into_iter().enumerate().map(|(id, path)| FileRow {
+            id: id as i64, path: path.to_path_buf(), dev: 0, inode: id as u64, btime: 0, hash: None, kind: None,
+            original_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            auto_name: None, ocr_text: None, naming_ctx: None, analyzed_at: None, capture_date: None,
+        }).collect();
+        let folder = Some(dir.path().to_path_buf());
+        let default_scope = SearchScope { folder: folder.clone(), ..SearchScope::default() };
+        let expanded_scope = SearchScope { folder, include_other_extensions: true, ..SearchScope::default() };
+        let lookup = |config: &Config, scope: &SearchScope| {
+            search(config, &model, &semantic, &db, rows.clone(), "OOMのログ", 10, scope).unwrap()
+        };
+
+        assert!(lookup(&cfg, &default_scope).is_empty());
+        let hits = lookup(&cfg, &expanded_scope);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(Path::new(&hits[0].path), actual);
+        assert_eq!(hits[0].snippet.as_deref(), Some("allocator: out of memory"));
+        cfg.search_other_extensions = true;
+        assert_eq!(lookup(&cfg, &default_scope).len(), 2);
+        std::fs::write(&actual, "allocator: started\n").unwrap();
+        assert_eq!(lookup(&cfg, &default_scope).len(), 1);
+    }
+
+    #[test]
+    fn configured_extras_respect_media_intent_and_explicit_expansion_can_include_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Mutex::new(Db::open(&dir.path().join("search.sqlite")).unwrap());
+        let semantic = Arc::new(SemanticIndex::new());
+        let model = ModelManager::new();
+        let cfg = Config { search_other_extensions: true, ..Config::default() };
+        let mut log = image_row(dir.path(), 1, "worker.log", "", None);
+        log.kind = None;
+        std::fs::write(&log.path, "音源を保存しました\n写真を保存しました\n").unwrap();
+        let lookup = |query: &str, scope: &SearchScope| {
+            search(&cfg, &model, &semantic, &db, vec![log.clone()], query, 10, scope).unwrap()
+        };
+
+        for query in ["worker 音源", "worker 写真"] {
+            assert!(lookup(query, &SearchScope::default()).is_empty());
+            assert_eq!(lookup(query, &SearchScope { include_files: true, ..SearchScope::default() }).len(), 1);
+            assert_eq!(lookup(query, &SearchScope { include_other_extensions: true, ..SearchScope::default() }).len(), 1);
+        }
+        let audio_scope = SearchScope { media: Some(SearchMedia::Audio), ..SearchScope::default() };
+        assert!(lookup("worker", &audio_scope).is_empty());
+        assert_eq!(lookup("text:音源", &SearchScope::default()).len(), 1);
+        assert!(!configured_other_extensions_apply("worker 音源", None, false));
+        assert!(configured_other_extensions_apply("worker 音源", None, true));
+        assert_eq!(suggested_search_expansion("ＯＯＭのログ", Some(SearchMedia::Audio)), (true, true));
+        assert_eq!(suggested_search_expansion("カタログとブログとログイン", None), (false, false));
+        assert_eq!(suggested_search_expansion("invoice files", None), (true, false));
+    }
+
+    #[test]
+    fn extra_top_k_skips_tied_later_bodies_and_still_checks_exact_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries: Vec<_> = ["b.log", "a.log", "release finished.log"].into_iter().enumerate().map(|(i, name)| {
+            let mut row = image_row(dir.path(), i as i64, name, "", None);
+            std::fs::write(&row.path, "release finished\n").unwrap();
+            row.kind = None;
+            IndexedRow::from_row(row).unwrap()
+        }).collect();
+        let query = extra::ExtraQuery::new("release finished");
+        let cancel = AtomicBool::new(false);
+        let mut progress = Vec::new();
+
+        let exact = query.search(&entries, &[], 1, &cancel, |_, done, total| progress.push((done, total)));
+        assert_eq!(Path::new(&exact[0].path), entries[2].path);
+        assert_eq!(progress, vec![(0, 3)]);
+
+        progress.clear();
+        let tied = query.search(&entries[..2], &[], 1, &cancel, |_, done, total| progress.push((done, total)));
+        assert_eq!(Path::new(&tied[0].path), entries[1].path);
+        assert_eq!(progress, vec![(0, 2), (0, 2)]);
+    }
+
+    #[test]
     fn deleted_files_are_excluded_lazily_across_search_paths() {
         let dir = tempfile::tempdir().unwrap();
         let db = Mutex::new(Db::open(&dir.path().join("lazy.sqlite")).unwrap());
@@ -2419,6 +2838,28 @@ mod tests {
         let hits = search_cached(&cfg, &model, &semantic, &db, "航空券予約確認", 10, &SearchScope::default()).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(Path::new(&hits[0].path), p2);
+    }
+
+    #[test]
+    fn corpus_delta_removes_displaced_rows_and_reuses_untouched_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.pdf");
+        let destination = dir.path().join("destination.pdf");
+        let db = Mutex::new(Db::open(&dir.path().join("delta.sqlite")).unwrap());
+        let (moved, kept) = {
+            let db = db.lock().unwrap();
+            let moved = db.insert_seen(&original, 1, 10, 1).unwrap();
+            db.insert_seen(&destination, 1, 11, 1).unwrap();
+            let kept = db.insert_seen(&dir.path().join("kept.pdf"), 1, 12, 1).unwrap();
+            (moved, kept)
+        };
+        let semantic = SemanticIndex::new();
+        let old = semantic.load_corpus(&db).unwrap();
+        db.lock().unwrap().set_path(moved, &destination).unwrap();
+        let next = semantic.load_corpus(&db).unwrap();
+        assert_eq!(next.iter().map(|row| row.id).collect::<Vec<_>>(), [moved, kept]);
+        assert_eq!(next[0].path, destination);
+        assert!(Arc::ptr_eq(&old[2], &next[1]));
     }
 
     #[test]

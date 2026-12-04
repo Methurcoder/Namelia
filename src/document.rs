@@ -10,7 +10,7 @@
 //! YAML, CSV, …) are excluded even when they are dropped on Namelia by hand.
 use anyhow::{bail, Context, Result};
 use regex::Regex;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -126,17 +126,23 @@ pub fn pdf_title(path: &Path) -> Option<String> {
             }
         }
     }
-    let data = std::fs::read(path).ok()?;
-    let window = |range: std::ops::Range<usize>| &data[range];
-    let n = data.len();
-    let tail = window(n.saturating_sub(262_144)..n);
-    let head = window(0..n.min(262_144));
-    for chunk in [tail, head] {
-        if let Some(t) = find_pdf_title(chunk) {
-            return Some(t);
-        }
+    pdf_title_from_file(path)
+}
+
+fn pdf_title_from_file(path: &Path) -> Option<String> {
+    const WINDOW: u64 = 256 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut buffer = vec![0; len.min(WINDOW) as usize];
+    file.seek(SeekFrom::Start(len.saturating_sub(WINDOW))).ok()?;
+    file.read_exact(&mut buffer).ok()?;
+    let tail = find_pdf_title(&buffer);
+    if tail.is_some() || len <= WINDOW {
+        return tail;
     }
-    None
+    file.rewind().ok()?;
+    file.read_exact(&mut buffer).ok()?;
+    find_pdf_title(&buffer)
 }
 
 fn find_pdf_title(data: &[u8]) -> Option<String> {
@@ -193,10 +199,15 @@ fn decode_pdf_string(b: &[u8]) -> String {
 
 fn read_zip_entry(archive: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<String> {
     let mut f = archive.by_name(name).ok()?;
-    let mut s = String::new();
+    let mut bytes = Vec::new();
     // Cap: huge spreadsheets do not need to be read in full.
-    f.by_ref().take(4_000_000).read_to_string(&mut s).ok()?;
-    Some(s)
+    let cropped = f.size() > 4_000_000;
+    f.by_ref().take(4_000_000).read_to_end(&mut bytes).ok()?;
+    if let Err(error) = std::str::from_utf8(&bytes) {
+        if !cropped || error.error_len().is_some() { return None; }
+        bytes.truncate(error.valid_up_to());
+    }
+    String::from_utf8(bytes).ok()
 }
 
 fn xml_unescape(s: &str) -> String {
@@ -403,11 +414,10 @@ fn audio_clips(path: &Path, dir: &Path) -> Vec<String> {
 
 /// Cut [start, start+len) seconds out of a 16 kHz mono 16-bit WAV (afconvert output).
 pub(crate) fn cut_wav(wav: &[u8], start: f64, len: f64) -> Option<Vec<u8>> {
-    let pos = wav.windows(4).position(|w| w == b"data")?;
-    let data = &wav[pos + 8..];
+    let data = crate::video::wav_data(wav)?;
     let bps = 16000 * 2;
     let a = ((start * bps as f64) as usize).min(data.len()) & !1;
-    let b = (a + (len * bps as f64) as usize).min(data.len()) & !1;
+    let b = a.saturating_add((len * bps as f64) as usize).min(data.len()) & !1;
     let pcm = &data[a..b];
     let mut out = Vec::with_capacity(44 + pcm.len());
     out.extend_from_slice(b"RIFF");
@@ -440,6 +450,20 @@ mod tests {
         assert_eq!(find_pdf_title(b"<< /Title (Quarterly Report) /Author (x) >>").as_deref(), Some("Quarterly Report"));
         // UTF-16BE hex: "請求書"
         assert_eq!(find_pdf_title(b"/Title <FEFF8ACB6C4266F8>").as_deref(), Some("請求書"));
+    }
+
+    #[test]
+    fn pdf_title_from_file_prefers_tail_and_falls_back_to_head() {
+        use std::io::Write;
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"/Title (Head title)").unwrap();
+        file.as_file().set_len(1024 * 1024).unwrap();
+        assert_eq!(pdf_title_from_file(file.path()).as_deref(), Some("Head title"));
+
+        file.seek(SeekFrom::End(-64)).unwrap();
+        file.write_all(b"/Title (Tail title)").unwrap();
+        assert_eq!(pdf_title_from_file(file.path()).as_deref(), Some("Tail title"));
     }
 
     #[test]

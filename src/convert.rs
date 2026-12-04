@@ -1,4 +1,4 @@
-//! Real format conversion when only the extension was changed (opt-in).
+//! Real format conversion when only the extension was changed.
 //!
 //! Safety protocol:
 //!   1. the original bytes are cloned to the backup folder first (APFS clonefile: instant, no extra space),
@@ -9,7 +9,11 @@
 use crate::config::backup_dir;
 use crate::fsutil::{ext_of, name_of, rename_excl, stem_of, unique_path};
 use crate::media::{self, has_tool};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use image::codecs::{gif::{GifDecoder, GifEncoder, Repeat}, webp::WebPDecoder};
+use image::{AnimationDecoder, ImageDecoder};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use crate::platform::command;
 use std::process::{Command, Stdio};
@@ -106,6 +110,7 @@ impl Fmt {
         self.compatible(other) || matches!((self, other), (Mp4 | Mov | M4v, Mp4 | Mov | M4v)) || matches!((self, other), (M4a | Aac, M4a | Aac))
     }
 
+    #[cfg(target_os = "macos")]
     fn sips_name(&self) -> Option<&'static str> {
         use Fmt::*;
         Some(match self {
@@ -141,7 +146,8 @@ fn run(cmd: &mut Command) -> Result<()> {
 
 fn ffmpeg(args: &[&str], src: &Path, extra: &[&str], out: &Path) -> Result<()> {
     if !has_tool("ffmpeg") {
-        bail!("ffmpeg is required for this conversion (brew install ffmpeg)");
+        let install = if cfg!(windows) { "winget install ffmpeg" } else { "brew install ffmpeg" };
+        bail!("ffmpeg is required for this conversion ({install})");
     }
     run(command("ffmpeg")
         .args(["-v", "error", "-nostdin", "-y"])
@@ -152,14 +158,28 @@ fn ffmpeg(args: &[&str], src: &Path, extra: &[&str], out: &Path) -> Result<()> {
         .arg(out))
 }
 
-/// Portable encoder (image crate): JPEG, PNG, GIF, BMP, TIFF, lossless WebP.
-fn portable(src: &Path, to: Fmt, out: &Path) -> Result<()> {
-    crate::imaging::convert(src, to.ext(), out)
+fn ffmpeg_still(src: &Path, out: &Path) -> Result<()> {
+    ffmpeg(&[], src, &["-frames:v", "1"], out)
 }
 
-#[cfg(windows)]
-fn sips(src: &Path, to: Fmt, out: &Path) -> Result<()> {
-    portable(src, to, out)
+fn portable_still(src: &Path, to: Fmt, out: &Path) -> Result<()> {
+    if matches!(to, Fmt::Jpeg | Fmt::Png | Fmt::Gif | Fmt::Bmp | Fmt::Tiff | Fmt::Webp) {
+        return crate::imaging::convert(src, to.ext(), out).or_else(|error| {
+            // Decode with FFmpeg, while retaining the portable encoders (including WebP when
+            // FFmpeg was built without its own WebP encoder).
+            let fallback = || {
+                if to == Fmt::Png {
+                    return ffmpeg_still(src, out);
+                }
+                let dir = tempfile::tempdir()?;
+                let png = dir.path().join("image.png");
+                ffmpeg_still(src, &png)?;
+                crate::imaging::convert(&png, to.ext(), out)
+            };
+            fallback().with_context(|| format!("portable image conversion failed: {error:#}"))
+        });
+    }
+    ffmpeg_still(src, out)
 }
 
 #[cfg(target_os = "macos")]
@@ -173,40 +193,154 @@ fn sips(src: &Path, to: Fmt, out: &Path) -> Result<()> {
     run(cmd.arg(src).arg("--out").arg(out))
 }
 
+fn transcode_still(src: &Path, to: Fmt, out: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if to.sips_name().is_some() {
+            match sips(src, to, out) {
+                Ok(()) => return Ok(()),
+                Err(error) => return portable_still(src, to, out)
+                    .with_context(|| format!("sips conversion failed: {error:#}")),
+            }
+        }
+        // FFmpeg may lack a decoder that macOS provides, e.g. HEIC on older builds.
+        return portable_still(src, to, out).or_else(|error| {
+            let dir = tempfile::tempdir()?;
+            let png = dir.path().join("image.png");
+            sips(src, Fmt::Png, &png).and_then(|()| portable_still(&png, to, out))
+                .with_context(|| format!("original image conversion failed: {error:#}"))
+        });
+    }
+    #[cfg(windows)]
+    portable_still(src, to, out)
+}
+
+const MAX_ANIMATION_CANVAS_PIXELS: u64 = 16 * 1024 * 1024;
+const MAX_VIDEO_INTERMEDIATE_PIXELS: u64 = 64 * 1024 * 1024;
+const MAX_VIDEO_INTERMEDIATE_FRAMES: usize = 5_000;
+
+fn image_reader(src: &Path) -> Result<BufReader<File>> {
+    Ok(BufReader::new(File::open(src)?))
+}
+
+fn animation_canvas_pixels(decoder: &impl ImageDecoder) -> Result<u64> {
+    let (width, height) = decoder.dimensions();
+    let pixels = u64::from(width) * u64::from(height);
+    ensure!(pixels <= MAX_ANIMATION_CANVAS_PIXELS, "animation canvas is too large to convert safely");
+    Ok(pixels)
+}
+
+fn animated_image(src: &Path, from: Fmt) -> Result<bool> {
+    match from {
+        Fmt::Gif => {
+            let mut decoder = GifDecoder::new(image_reader(src)?)?;
+            animation_canvas_pixels(&decoder)?;
+            decoder.set_limits(image::Limits::default())?;
+            let mut frames = decoder.into_frames();
+            frames.next().transpose()?.context("GIF has no frames")?;
+            Ok(frames.next().transpose()?.is_some())
+        }
+        Fmt::Webp => Ok(WebPDecoder::new(image_reader(src)?)?.has_animation()),
+        _ => Ok(false),
+    }
+}
+
+fn webp_animation_to_gif(src: &Path, out: &Path, video_intermediate: bool) -> Result<()> {
+    use image::metadata::LoopCount;
+
+    let decoder = WebPDecoder::new(image_reader(src)?)?;
+    let canvas_pixels = animation_canvas_pixels(&decoder)?;
+    let mut writer = BufWriter::new(File::create(out)?);
+    let mut encoder = GifEncoder::new(&mut writer);
+    if !video_intermediate {
+        match decoder.loop_count() {
+            LoopCount::Infinite => encoder.set_repeat(Repeat::Infinite)?,
+            // WebP stores play count, while GIF stores the repetitions after the first play.
+            LoopCount::Finite(plays) if plays.get() > 1 => encoder.set_repeat(Repeat::Finite((plays.get() - 1).try_into()?))?,
+            LoopCount::Finite(_) => {}
+        }
+    }
+    let mut frames_written = 0;
+    let mut elapsed_ms = 0_u64;
+    let mut emitted_centiseconds = 0_u64;
+    for frame in decoder.into_frames() {
+        if video_intermediate {
+            ensure!(frames_written < MAX_VIDEO_INTERMEDIATE_FRAMES
+                && (frames_written as u64 + 1) * canvas_pixels <= MAX_VIDEO_INTERMEDIATE_PIXELS,
+                "WebP animation is too large to convert to video with this decoder");
+        }
+        let frame = frame?;
+        let (ms, denominator) = frame.delay().numer_denom_ms();
+        elapsed_ms += u64::from(ms) / u64::from(denominator);
+        // GIF only stores centiseconds. Round the timeline so fractional-frame errors do not
+        // accumulate over the animation. Leave each input frame visible for at least one tick.
+        let centiseconds = ((elapsed_ms + 5) / 10).saturating_sub(emitted_centiseconds).max(1);
+        ensure!(centiseconds <= u64::from(u16::MAX), "frame delay is too long for GIF");
+        let delay = image::Delay::from_numer_denom_ms(centiseconds as u32 * 10, 1);
+        encoder.encode_frame(image::Frame::from_parts(frame.into_buffer(), 0, 0, delay))?;
+        emitted_centiseconds += centiseconds;
+        frames_written += 1;
+    }
+    ensure!(frames_written > 0, "animated WebP has no frames");
+    drop(encoder);
+    writer.flush()?;
+    Ok(())
+}
+
+fn image_to_image(src: &Path, from: Fmt, to: Fmt, out: &Path) -> Result<()> {
+    if !animated_image(src, from)? {
+        return transcode_still(src, to, out);
+    }
+    match (from, to) {
+        (Fmt::Gif, Fmt::Gif) | (Fmt::Webp, Fmt::Webp) => {
+            std::fs::copy(src, out)?;
+            Ok(())
+        }
+        (Fmt::Webp, Fmt::Gif) => webp_animation_to_gif(src, out, false),
+        (Fmt::Gif, Fmt::Webp) => {
+            ffmpeg(&["-xerror"], src, &["-c:v", "libwebp_anim", "-lossless", "1", "-fps_mode", "passthrough"], out)
+                .context("converting a GIF animation to WebP requires FFmpeg with libwebp_anim support")?;
+            let decoder = WebPDecoder::new(image_reader(out)?)?;
+            animation_canvas_pixels(&decoder)?;
+            let mut frames = decoder.into_frames();
+            frames.next().transpose()?.context("WebP output has no frames")?;
+            ensure!(frames.next().transpose()?.is_some(), "conversion lost the GIF animation");
+            Ok(())
+        }
+        _ => bail!("cannot preserve animation when converting {} to {}", from.ext(), to.ext()),
+    }
+}
+
+fn image_to_video(src: &Path, from: Fmt, to: Fmt, out: &Path) -> Result<()> {
+    let animated = animated_image(src, from)?;
+    let filter = if animated {
+        // A GIF tick is 10ms. Represent each tick so the final frame keeps its display time.
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2,fps=100"
+    } else {
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+    };
+    let mut extra = vec!["-pix_fmt", "yuv420p", "-vf", filter];
+    if matches!(to, Fmt::Mp4 | Fmt::Mov | Fmt::M4v) {
+        extra.extend(["-movflags", "+faststart"]);
+    }
+    let gif_args = ["-xerror", "-min_delay", "1"];
+    if from == Fmt::Webp && animated {
+        // FFmpeg builds that cannot decode animated WebP can still consume the decoded frames.
+        let dir = tempfile::tempdir()?;
+        let gif = dir.path().join("animation.gif");
+        webp_animation_to_gif(src, &gif, true)?;
+        ffmpeg(&gif_args, &gif, &extra, out)?;
+        return verify(out, to, &gif);
+    }
+    ffmpeg(if from == Fmt::Gif { &gif_args } else { &["-xerror"] }, src, &extra, out)
+}
+
 /// Convert `src` (real format `from`) into `out` as `to`.
 pub fn transcode(src: &Path, from: Fmt, to: Fmt, out: &Path) -> Result<()> {
     use Domain::*;
     match (from.domain(), to.domain()) {
-        (Image, Image) => {
-            let native = if cfg!(windows) {
-                matches!(to, Fmt::Jpeg | Fmt::Png | Fmt::Gif | Fmt::Bmp | Fmt::Tiff | Fmt::Webp)
-            } else {
-                to.sips_name().is_some()
-            };
-            if native && !(from == Fmt::Gif && to == Fmt::Gif) {
-                sips(src, to, out)
-            } else if to == Fmt::Webp && portable(src, to, out).is_ok() {
-                Ok(())
-            } else {
-                // WebP / AVIF output: ffmpeg; go through PNG if ffmpeg cannot decode the source (e.g. HEIC).
-                let extra: &[&str] = match to {
-                    Fmt::Webp => &["-frames:v", "1", "-c:v", "libwebp", "-quality", "90"],
-                    _ => &["-frames:v", "1"],
-                };
-                ffmpeg(&[], src, extra, out).or_else(|_| {
-                    let dir = tempfile::tempdir()?;
-                    let png = dir.path().join("i.png");
-                    sips(src, Fmt::Png, &png)?;
-                    ffmpeg(&[], &png, extra, out)
-                })
-            }
-        }
-        (Image, Video) if matches!(from, Fmt::Gif | Fmt::Webp) => ffmpeg(
-            &[],
-            src,
-            &["-movflags", "+faststart", "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"],
-            out,
-        ),
+        (Image, Image) => image_to_image(src, from, to, out),
+        (Image, Video) if matches!(from, Fmt::Gif | Fmt::Webp) => image_to_video(src, from, to, out),
         (Video, Image) if to == Fmt::Gif => ffmpeg(
             &[],
             src,
@@ -230,13 +364,16 @@ pub fn transcode(src: &Path, from: Fmt, to: Fmt, out: &Path) -> Result<()> {
                 Fmt::Webm => vec![vec!["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-row-mt", "1", "-c:a", "libopus"]],
                 Fmt::Avi => vec![vec!["-c:v", "mpeg4", "-q:v", "3", "-c:a", "libmp3lame"]],
                 _ => vec![
-                    vec!["-c:v", "h264_videotoolbox", "-q:v", "65", "-c:a", "aac", "-movflags", "+faststart"],
-                    vec!["-c:v", "h264_videotoolbox", "-b:v", "8M", "-c:a", "aac", "-movflags", "+faststart"],
-                    vec!["-c:v", "libx264", "-crf", "20", "-preset", "veryfast", "-c:a", "aac", "-movflags", "+faststart"],
+                    vec!["-c:v", "h264_videotoolbox", "-q:v", "65", "-c:a", "aac"],
+                    vec!["-c:v", "h264_videotoolbox", "-b:v", "8M", "-c:a", "aac"],
+                    vec!["-c:v", "libx264", "-crf", "20", "-preset", "veryfast", "-c:a", "aac"],
                 ],
             };
             let mut last = None;
-            for a in attempts {
+            for mut a in attempts {
+                if mp4ish {
+                    a.extend(["-movflags", "+faststart"]);
+                }
                 match ffmpeg(&[], src, &a, out) {
                     Ok(()) => return Ok(()),
                     Err(e) => last = Some(e),
@@ -282,7 +419,14 @@ pub fn verify(out: &Path, to: Fmt, src: &Path) -> Result<()> {
         Domain::Video | Domain::Audio => {
             if has_tool("ffprobe") {
                 let d_out = media::video_duration(out).context("output does not decode")?;
-                if let Some(d_src) = media::video_duration(src) {
+                let d_src = if real_format(src) == Some(Fmt::Gif) {
+                    command("ffprobe").args(["-v", "error", "-min_delay", "1", "-show_entries", "format=duration", "-of", "csv=p=0"])
+                        .arg(src).output().ok()
+                        .and_then(|p| String::from_utf8_lossy(&p.stdout).trim().parse().ok())
+                } else {
+                    media::video_duration(src)
+                };
+                if let Some(d_src) = d_src {
                     if d_src > 1.0 && (d_out - d_src).abs() / d_src > 0.05 {
                         bail!("duration changed ({d_src:.1}s -> {d_out:.1}s)");
                     }
@@ -402,5 +546,44 @@ pub fn cleanup_backups(keep_days: u32) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+
+    #[test]
+    fn webp_to_gif_keeps_animation_and_still_targets_are_rejected() {
+        // Three solid-color frames with distinct delays and three plays, encoded by libwebp.
+        let bytes = base64::engine::general_purpose::STANDARD.decode(concat!(
+            "UklGRrQAAABXRUJQVlA4WAoAAAACAAAABwAABQAAQU5JTQYAAAAAAAAAAwBBTk1GKAAAAAAAAAAAAAcAAAUAAGQAAAJWUDhMDwAAAC8H",
+            "QAEABxD9j/4HIqL/AQBBTk1GKAAAAAAAAAAAAAcAAAUAANwAAABWUDhMDwAAAC8HQAEAB9D/iP4HIqL/AQBBTk1GKAAAAAAAAAAAAAcA",
+            "AAUAAIwAAABWUDhMDwAAAC8HQAEABxDR//4HIqL/AQA="
+        )).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source.webp");
+        let out = dir.path().join("out.gif");
+        let still = dir.path().join("still.png");
+        std::fs::write(&src, bytes).unwrap();
+        assert!(animated_image(&src, Fmt::Webp).unwrap());
+        assert!(transcode(&src, Fmt::Webp, Fmt::Png, &still).is_err());
+        assert!(!still.exists());
+
+        transcode(&src, Fmt::Webp, Fmt::Gif, &out).unwrap();
+        let decoder = GifDecoder::new(image_reader(&out).unwrap()).unwrap();
+        assert!(matches!(decoder.loop_count(), image::metadata::LoopCount::Finite(n) if n.get() == 2));
+        let frames = decoder.into_frames().collect_frames().unwrap();
+        assert_eq!(frames.len(), 3);
+        for (frame, (color, delay)) in frames.iter().zip([([255, 0, 0, 255], 100), ([0, 255, 0, 255], 220), ([0, 0, 255, 255], 140)]) {
+            // GIF can quantize a color to a nearby palette entry.
+            let pixel = frame.buffer().get_pixel(4, 3).0;
+            assert!(pixel.into_iter().zip(color).all(|(actual, expected)| actual.abs_diff(expected) <= 1));
+            assert_eq!(frame.delay().numer_denom_ms(), (delay, 1));
+        }
+        assert!(animated_image(&out, Fmt::Gif).unwrap());
+        assert!(transcode(&out, Fmt::Gif, Fmt::Png, &still).is_err());
+        assert!(!still.exists());
     }
 }

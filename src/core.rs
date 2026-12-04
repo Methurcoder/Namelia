@@ -15,11 +15,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub struct Core {
-    cfg: RwLock<Config>,
+    cfg: RwLock<Arc<Config>>,
     pub db: Mutex<Db>,
     pub model: ModelManager,
     pub titles: ModelManager,
     pub semantic: Arc<search::SemanticIndex>,
+    visual_searches: search::VisualSearches,
     pub paused: AtomicBool,
     pub reload: AtomicBool,
     pub stopping: AtomicBool,
@@ -33,23 +34,70 @@ pub fn identity(p: &Path) -> Result<(u64, u64, i64)> {
     Ok(crate::platform::file_identity(p)?)
 }
 
+fn has_automatic_name(path: &Path, kind: Kind) -> bool {
+    let stem = stem_of(path);
+    if fsutil::is_generic_name(&stem) {
+        return true;
+    }
+    if kind != Kind::Image {
+        return false;
+    }
+    fsutil::image_export_name(&stem).is_some_and(|name| {
+        std::fs::metadata(path).and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| name.matches_modified_time(modified))
+    })
+}
+
+fn verify_restore_file(path: &Path, row: Option<&FileRow>) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(Error::new(ErrorKind::InvalidData, "the path no longer points to a file"));
+    }
+    if let Some(row) = row.filter(|row| row.inode != 0) {
+        if crate::platform::file_identity(path)? != (row.dev, row.inode, row.btime) {
+            return Err(Error::new(ErrorKind::InvalidData, "the file does not match this history entry"));
+        }
+    }
+    Ok(())
+}
+
+/// Prefer the tracked location. An earlier path is safe to use only if its file ID still matches.
+pub(crate) fn history_current_path<'a>(
+    history: &'a HistoryRow,
+    row: Option<&'a FileRow>,
+) -> (&'a Path, std::io::Result<()>) {
+    let current = row.map_or(history.to_path.as_path(), |r| r.path.as_path());
+    let status = verify_restore_file(current, row);
+    if current != history.to_path
+        && status.as_ref().is_err_and(|error| matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData))
+        && row.is_some_and(|r| r.inode != 0)
+        && verify_restore_file(&history.to_path, row).is_ok()
+    {
+        return (&history.to_path, Ok(()));
+    }
+    (current, status)
+}
+
 impl Core {
     pub fn new() -> Result<Self> {
-        let cfg = Config::load()?;
-        let db = Db::open(&config::db_path())?;
-        Ok(Self {
-            cfg: RwLock::new(cfg),
+        Ok(Self::with_database(Config::load()?, Db::open(&config::db_path())?))
+    }
+
+    fn with_database(cfg: Config, db: Db) -> Self {
+        Self {
+            cfg: RwLock::new(Arc::new(cfg)),
             db: Mutex::new(db),
             model: ModelManager::new(),
             titles: ModelManager::for_titles(),
             semantic: Arc::new(search::SemanticIndex::new()),
+            visual_searches: search::VisualSearches::default(),
             paused: AtomicBool::new(false),
             reload: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             index_wake: AtomicBool::new(true),
             log: Mutex::new(Vec::new()),
             ui_sink: Mutex::new(None),
-        })
+        }
     }
 
     pub fn set_ui_sink(&self, f: Box<dyn Fn(serde_json::Value) + Send>) {
@@ -68,12 +116,23 @@ impl Core {
     }
 
     pub fn cfg(&self) -> Config {
-        self.cfg.read().unwrap().clone()
+        self.cfg_snapshot().as_ref().clone()
+    }
+
+    pub(crate) fn cfg_snapshot(&self) -> Arc<Config> {
+        Arc::clone(&self.cfg.read().unwrap())
     }
 
     pub fn set_cfg(&self, c: Config) -> Result<()> {
+        let mut cfg = self.cfg.write().unwrap();
         c.save()?;
-        *self.cfg.write().unwrap() = c;
+        if cfg.model != c.model || cfg.mode != c.mode || cfg.naming_mode != c.naming_mode
+            || cfg.search_semantic != c.search_semantic
+            || cfg.search_embedding_gguf != c.search_embedding_gguf
+        {
+            self.reload_models();
+        }
+        *cfg = Arc::new(c);
         self.reload.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -83,9 +142,25 @@ impl Core {
     }
 
     pub fn reload_cfg(&self) -> Result<()> {
-        *self.cfg.write().unwrap() = Config::load()?;
+        let mut cfg = self.cfg.write().unwrap();
+        let next = Config::load()?;
+        self.reload_models();
+        *cfg = Arc::new(next);
         self.reload.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn reload_models(&self) {
+        self.model.shutdown();
+        self.titles.shutdown();
+        self.semantic.reload_model();
+    }
+
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.model.close();
+        self.titles.close();
+        self.semantic.shutdown();
     }
 
     pub fn log(&self, msg: impl Into<String>) {
@@ -117,7 +192,7 @@ impl Core {
 
     /// Analyse a file and propose a name. Identical content already named => reuse that decision.
     pub fn propose(&self, path: &Path) -> Result<(Proposal, String)> {
-        let cfg = self.cfg();
+        let cfg = self.cfg_snapshot();
         let hash = media::hash_file(path)?;
         let japanese = cfg.japanese();
         let same_content = self.db.lock().unwrap().by_hash(&hash)?;
@@ -171,7 +246,7 @@ impl Core {
 
     /// `auto`: called by the watcher — content-less files (black videos) keep their name.
     pub fn name_file_opts(&self, path: &Path, apply: bool, auto: bool) -> Result<(Proposal, Option<PathBuf>)> {
-        let cfg = self.cfg();
+        let cfg = self.cfg_snapshot();
         let path = fsutil::canon(path).with_context(|| format!("{}", path.display()))?;
         let row = self.row_for(&path)?;
         let (prop, hash) = self.propose(&path)?;
@@ -198,7 +273,7 @@ impl Core {
             self.log(format!("AI title generation unavailable: {}", prop.ctx.title_error.as_deref().unwrap_or_default()));
         }
         let incomplete_image = cfg!(target_os = "macos") && prop.kind == Kind::Image && prop.ocr_failed;
-        if incomplete_image && cfg.store_ocr_text {
+        if cfg.store_ocr_text && (prop.ocr_failed || prop.ctx.title_error.is_some()) {
             self.trigger_content_index();
         }
         // A visual-only suggestion is useful for review, but an automatic rename needs OCR to finish.
@@ -222,7 +297,7 @@ impl Core {
 
     /// Extract searchable text/title metadata for `path` without calling an LLM or renaming it.
     pub fn index_file_content(&self, path: &Path) -> Result<bool> {
-        let cfg = self.cfg();
+        let cfg = self.cfg_snapshot();
         let path = fsutil::canon(path).with_context(|| format!("{}", path.display()))?;
         let row = self.row_for(&path)?;
         let hash = media::hash_file(&path)?;
@@ -270,7 +345,7 @@ impl Core {
     /// Rename to a name the user picked (from the candidates or typed). Keeps history; a name that
     /// differs from the model's choice is recorded as a naming correction (SFT signal).
     pub fn rename_to(&self, path: &Path, name: &str) -> Result<PathBuf> {
-        let cfg = self.cfg();
+        let cfg = self.cfg_snapshot();
         let path = fsutil::canon(path).with_context(|| format!("{}", path.display()))?;
         let row = self.row_for(&path)?;
         let given = Path::new(name.trim());
@@ -322,15 +397,13 @@ impl Core {
 
     fn undo_entry(&self, h: &HistoryRow) -> Result<PathBuf> {
         let db_row = self.db.lock().unwrap().by_id(h.file_id)?;
-        let current = db_row.as_ref().map(|r| r.path.clone()).unwrap_or(h.to_path.clone());
-        if !current.exists() {
-            bail!("{} no longer exists", current.display());
-        }
+        let (current, status) = history_current_path(h, db_row.as_ref());
+        status.with_context(|| format!("cannot restore {}", current.display()))?;
         let dir = current.parent().unwrap_or(Path::new("/")).to_path_buf();
         let out = match h.action.as_str() {
             "rename" => {
-                let target = unique_path(&dir, &stem_of(&h.from_path), ext_of(&h.from_path).as_deref(), Some(&current));
-                rename_excl(&current, &target)?;
+                let target = unique_path(&dir, &stem_of(&h.from_path), ext_of(&h.from_path).as_deref(), Some(current));
+                rename_excl(current, &target)?;
                 target
             }
             "convert" => {
@@ -341,8 +414,8 @@ impl Core {
                 let target = unique_path(&dir, &stem_of(&h.from_path), ext_of(&h.from_path).as_deref(), None);
                 std::fs::copy(backup, &target)?;
                 // Keep the converted version in backups too, never delete user data.
-                convert::backup_copy(&current, &name_of(&current))?;
-                std::fs::remove_file(&current)?;
+                convert::backup_copy(current, &name_of(current))?;
+                std::fs::remove_file(current)?;
                 target
             }
             other => bail!("cannot undo action {other}"),
@@ -356,7 +429,7 @@ impl Core {
             if h.action == "rename" {
                 db.set_auto_name(r.id, None)?;
             }
-            if self.cfg().collect_feedback {
+            if self.cfg_snapshot().collect_feedback {
                 if let (Some(ctx), true) = (r.naming_ctx.as_ref(), h.action == "rename") {
                     let _ = db.add_feedback(
                         "naming",
@@ -390,13 +463,33 @@ impl Core {
 
     /// Undo one history entry and everything done to the same file after it.
     pub fn restore_entry(&self, hid: i64) -> Result<PathBuf> {
-        let all = self.db.lock().unwrap().history(100_000, false)?;
-        let h = all.iter().find(|h| h.id == hid).context("this change was already undone or is unknown")?;
-        let mut out = h.to_path.clone();
-        for later in all.iter().filter(|x| x.file_id == h.file_id && x.id >= hid) {
-            out = self.undo_entry(later)?;
+        let mut entries = self.db.lock().unwrap().history_to_restore(hid)?.into_iter();
+        let first = entries.next().context("this change was already undone or is unknown")?;
+        let mut out = self.undo_entry(&first)?;
+        for entry in entries {
+            out = self.undo_entry(&entry)?;
         }
         Ok(out)
+    }
+
+    /// Reconnect a moved file selected in the history window, then undo the requested change.
+    #[cfg(feature = "gui")]
+    pub(crate) fn restore_entry_at(&self, hid: i64, file: &Path) -> Result<PathBuf> {
+        let path = fsutil::canon(file).with_context(|| format!("{}", file.display()))?;
+        {
+            let db = self.db.lock().unwrap();
+            let entry = db.history_entry(hid)?.filter(|entry| !entry.undone)
+                .context("this change was already undone or is unknown")?;
+            let row = db.by_id(entry.file_id)?.filter(|row| row.inode != 0)
+                .context("the original file ID is unavailable")?;
+            verify_restore_file(&path, Some(&row))
+                .with_context(|| format!("cannot use {} for this history entry", path.display()))?;
+            if db.by_path(&path)?.is_some_and(|record| record.id != row.id) {
+                bail!("the selected path already has a different history record");
+            }
+            db.set_path(row.id, &path)?;
+        }
+        self.restore_entry(hid)
     }
 
     /// Files in `dir` (not its subfolders) that Namelia can name, for a bulk dry run.
@@ -408,11 +501,16 @@ impl Core {
             if fsutil::is_hidden_or_partial(&p) || !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 continue;
             }
-            if !matches!(namer::kind_of(&p), Kind::Image | Kind::Video | Kind::Document | Kind::Audio) {
+            let kind = namer::kind_of(&p);
+            if !matches!(kind, Kind::Image | Kind::Video | Kind::Document | Kind::Audio) {
                 continue;
             }
-            if only_generic && !fsutil::is_generic_name(&stem_of(&p)) {
-                continue;
+            if only_generic {
+                let stem = stem_of(&p);
+                let image_export = kind == Kind::Image && fsutil::image_export_name(&stem).is_some();
+                if !image_export && !fsutil::is_generic_name(&stem) {
+                    continue;
+                }
             }
             out.push(p);
         }
@@ -437,7 +535,7 @@ impl Core {
     /// Record everything already in the watched folders (these are NOT auto-renamed).
     pub fn scan_baseline(&self) -> Result<usize> {
         const BATCH: usize = 500;
-        let cfg = self.cfg();
+        let cfg = self.cfg_snapshot();
         let mut n = 0;
         let mut batch = Vec::with_capacity(BATCH);
         for d in &cfg.watch_dirs {
@@ -490,7 +588,7 @@ impl Core {
         if !meta.is_file() || meta.len() == 0 {
             return Ok(());
         }
-        let cfg = self.cfg();
+        let cfg = self.cfg_snapshot();
         if !config::is_under_watch(&cfg, path) {
             return Ok(());
         }
@@ -504,16 +602,20 @@ impl Core {
                 return Ok(()); // known file, content change only
             }
         }
-        match by_inode {
-            Some(row) if row.path != path && !row.path.exists() => {
+        match (by_inode, by_path) {
+            (Some(row), _) if row.path != path && (!row.path.exists() || fsutil::spelling_changed(&row.path, path)) => {
                 let old = row.path.clone();
                 self.db.lock().unwrap().set_path(row.id, path)?;
                 self.on_renamed(&row, &old, path, &cfg);
                 Ok(())
             }
+            (_, Some(row)) => {
+                self.db.lock().unwrap().replace_identity(row.id, dev, ino, bt)?;
+                self.trigger_content_index();
+                Ok(())
+            }
             _ => {
-                let id = self.db.lock().unwrap().insert_seen(path, dev, ino, bt)?;
-                let _ = id;
+                self.db.lock().unwrap().insert_seen(path, dev, ino, bt)?;
                 self.maybe_auto_name(path, &cfg)
             }
         }
@@ -580,14 +682,18 @@ impl Core {
         if !matches!(kind, Kind::Image | Kind::Video | Kind::Document | Kind::Audio) {
             return Ok(());
         }
-        if !cfg.auto_rename || (cfg.rename_only_generic_names && !fsutil::is_generic_name(&stem_of(path))) {
-            if cfg.store_ocr_text {
-                let _ = self.index_file_content(path);
+        if !cfg.auto_rename || (cfg.rename_only_generic_names && !has_automatic_name(path, kind)) {
+            if cfg.store_ocr_text && !matches!(self.index_file_content(path), Ok(true)) {
+                self.trigger_content_index();
             }
             return Ok(());
         }
         let t = std::time::Instant::now();
-        let (prop, new) = self.name_file_opts(path, true, true)?;
+        let result = self.name_file_opts(path, true, true);
+        if result.is_err() && cfg.store_ocr_text {
+            self.trigger_content_index();
+        }
+        let (prop, new) = result?;
         if prop.ctx.blank {
             self.log(format!("{}: no visible content, name kept", name_of(path)));
         }
@@ -605,25 +711,42 @@ impl Core {
     // ------------------------------------------------------------------ search
 
     pub fn search(&self, query: &str, limit: usize, scope: &search::SearchScope) -> Result<Vec<Hit>> {
-        let cfg = self.cfg();
+        let cfg = self.cfg_snapshot();
         search::search_cached(&cfg, &self.model, &self.semantic, &self.db, query, limit, scope)
     }
 
-    pub fn search_streaming<F: FnMut(search::SearchUpdate)>(
+    pub(crate) fn search_streaming<F: FnMut(search::SearchUpdate)>(
         &self,
         query: &str,
         limit: usize,
         scope: &search::SearchScope,
-        cancel: &std::sync::atomic::AtomicBool,
+        continue_images: bool,
+        cancel: &AtomicBool,
         on_update: F,
-    ) -> Result<Vec<Hit>> {
-        let cfg = self.cfg();
-        search::search_cached_streaming(&cfg, &self.model, &self.semantic, &self.db, query, limit, scope, cancel, on_update)
+    ) -> Result<(Vec<Hit>, Option<search::VisualCursor>)> {
+        let cfg = self.cfg_snapshot();
+        let mut plan = None;
+        let hits = search::search_cached_streaming(
+            &cfg, &self.model, &self.semantic, &self.db, query, limit, scope, cancel,
+            continue_images.then_some(&mut plan), on_update,
+        )?;
+        let cursor = plan.filter(|_| !cancel.load(Ordering::Relaxed))
+            .map(|plan| self.visual_searches.start(cfg, plan));
+        Ok((hits, cursor))
+    }
+
+    pub(crate) fn search_more_images(
+        &self,
+        cursor: search::VisualCursor,
+        cancel: &AtomicBool,
+        on_update: impl FnMut(search::SearchUpdate),
+    ) -> Result<(Vec<Hit>, Option<search::VisualCursor>)> {
+        self.visual_searches.next(cursor, &self.model, cancel, on_update)
     }
 
     /// User opened a search hit: positive example (hits ranked above it: weak negatives).
     pub fn record_open(&self, query: &str, opened: &str, shown: &[String]) {
-        if !self.cfg().collect_feedback {
+        if !self.cfg_snapshot().collect_feedback {
             return;
         }
         let above: Vec<&str> = shown.iter().take_while(|h| h.as_str() != opened).map(|h| h.as_str()).collect();
@@ -635,7 +758,7 @@ impl Core {
     }
 
     pub fn search_model_loaded(&self) -> bool {
-        let c = self.cfg();
+        let c = self.cfg_snapshot();
         if c.search_semantic {
             self.semantic.is_loaded()
         } else {
@@ -644,7 +767,7 @@ impl Core {
     }
 
     pub fn search_model_loading(&self) -> bool {
-        let c = self.cfg();
+        let c = self.cfg_snapshot();
         if c.search_semantic {
             self.semantic.is_loading() || self.model.is_loading()
         } else {
@@ -653,7 +776,7 @@ impl Core {
     }
 
     pub fn status(&self) -> String {
-        let cfg = self.cfg();
+        let cfg = self.cfg_snapshot();
         let (files, hist, fb) = self.db.lock().unwrap().counts().unwrap_or((0, 0, 0));
         format!(
             "{} | mode: {:?} | model: {} | watching {} folder(s) | files {files}, operations {hist}, feedback {fb} | convert-on-ext-change: {}",
@@ -668,8 +791,7 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::SeqCst);
-        self.semantic.shutdown();
+        self.stop();
     }
 }
 
@@ -699,7 +821,86 @@ fn resolve_ocr_to_store<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_ocr_to_store;
+    use super::*;
+
+
+    #[test]
+    fn image_export_auto_rename_requires_a_close_file_timestamp() {
+        use chrono::{Local, TimeZone};
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let named_time = SystemTime::from(Local.with_ymd_and_hms(2026, 12, 4, 12, 30, 15).single().unwrap());
+        for (filename, kind, offset, expected) in [
+            ("AnotherApp Image 2026-12-04 12_30_15.png", Kind::Image, 0, true),
+            ("AnotherApp Image 2026-12-04 12_30_15.png", Kind::Image, 120, true),
+            ("Project Image 2026-12-04 12_30_15.png", Kind::Image, 121, false),
+            ("Project Image 2026-12-04 12_30_15.png", Kind::Image, 3_600, false),
+            ("AnotherApp Image 2026-12-04.png", Kind::Image, 0, false),
+            ("AnotherApp Image 2026-12-04 12_30_15.txt", Kind::Document, 0, false),
+            ("AnotherApp Image 2026-12-04 12_30_15 draft.png", Kind::Image, 0, false),
+            ("IMG_4567.png", Kind::Image, 3_600, true),
+        ] {
+            let path = dir.path().join(filename);
+            File::create(&path).unwrap()
+                .set_times(FileTimes::new().set_modified(named_time + Duration::from_secs(offset)))
+                .unwrap();
+            assert_eq!(has_automatic_name(&path, kind), expected, "{filename} at {offset}s");
+        }
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn moved_history_entry_can_restore_only_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("history.sqlite");
+        let start = dir.path().join("Screenshot 2026-12-03.png");
+        std::fs::write(&start, b"original screenshot").unwrap();
+        let renamed = {
+            let core = Core::with_database(Config::default(), Db::open(&database).unwrap());
+            core.rename_to(&start, "picked-title").unwrap()
+        };
+
+        let core = Core::with_database(Config::default(), Db::open(&database).unwrap());
+        let entry = core.db.lock().unwrap().history(1, false).unwrap().remove(0);
+        let folder = dir.path().join("moved");
+        std::fs::create_dir(&folder).unwrap();
+        let moved = folder.join(renamed.file_name().unwrap());
+        std::fs::rename(&renamed, &moved).unwrap();
+        let missing = core.restore_entry(entry.id).unwrap_err();
+        assert_eq!(missing.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
+
+        std::fs::write(&renamed, b"unrelated").unwrap();
+        let different = core.restore_entry_at(entry.id, &renamed).unwrap_err();
+        assert_eq!(different.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::InvalidData);
+        let rejected = core.restore_entry(entry.id).unwrap_err();
+        assert_eq!(rejected.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&renamed).unwrap(), b"unrelated");
+
+        let recovered = core.restore_entry_at(entry.id, &moved).unwrap();
+        assert_eq!(recovered.file_name(), start.file_name());
+        assert_eq!(recovered.parent(), Some(fsutil::canon(&folder).unwrap().as_path()));
+        assert_eq!(std::fs::read(recovered).unwrap(), b"original screenshot");
+        assert!(!moved.exists());
+        assert!(core.db.lock().unwrap().history_entry(entry.id).unwrap().unwrap().undone);
+    }
+
+    #[test]
+    fn history_falls_back_to_the_recorded_path_only_for_matching_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.png");
+        std::fs::write(&original, b"tracked").unwrap();
+        let core = Core::with_database(Config::default(), Db::open(&dir.path().join("history.sqlite")).unwrap());
+        let renamed = core.rename_to(&original, "title").unwrap();
+        let entry = core.db.lock().unwrap().history(1, false).unwrap().remove(0);
+        core.db.lock().unwrap().set_path(entry.file_id, &dir.path().join("absent.png")).unwrap();
+        let restored = core.restore_entry(entry.id).unwrap();
+        assert_eq!(restored.file_name(), original.file_name());
+        assert_eq!(std::fs::read(restored).unwrap(), b"tracked");
+        assert!(!renamed.exists());
+    }
+
 
     #[test]
     fn ocr_preservation_handles_failures_and_same_hash() {

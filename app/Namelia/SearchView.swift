@@ -28,6 +28,54 @@ enum SearchOrder: String, CaseIterable {
     }
 }
 
+private struct SearchExpansion: OptionSet {
+    let rawValue: Int
+
+    static let files = Self(rawValue: 1 << 0)
+    static let otherExtensions = Self(rawValue: 1 << 1)
+
+    var label: String {
+        if contains([.files, .otherExtensions]) {
+            return String(localized: "ファイルとその他の拡張子も含めて検索")
+        }
+        if contains(.files) {
+            return String(localized: "ファイルも含めて検索")
+        }
+        return String(localized: "その他の拡張子も含めて検索")
+    }
+
+    // Keep the button available when the engine keeps an inferred media restriction.
+    static func hasMediaHint(_ query: String) -> Bool {
+        let query = query.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+        if query.hasPrefix("ocr:") || query.hasPrefix("text:") { return false }
+        return [
+            "pdf", "書類", "資料", "文書", "ドキュメント", "document", "スプレッドシート", "word", "excel", "powerpoint",
+            "音声", "音源", "録音", "ボイスメモ", "音楽", "audio", "recording", "voice memo", "podcast",
+            "動画", "ビデオ", "video", "movie", "録画", "画面収録", "clip",
+            "写真", "画像", "スクショ", "スクリーンショット", "photo", "picture", "image", "screenshot",
+        ].contains(where: query.contains)
+    }
+
+    static func suggested(for query: String, media: SearchMedia) -> Self {
+        let query = query.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+        let namesFiles = query.contains("ファイル") || query.range(
+            of: #"\bfiles?\b"#, options: .regularExpression
+        ) != nil
+        let namesOtherExtensions = query.range(
+            of: #"(?<!カタ)(?<!ブ)ログ(?!イン|アウト)|\b(?:logs?|stdout|stderr|oom|trace|jsonl|ndjson|csv)\b|(?:^|[\s「(])\.[a-z][a-z0-9]{0,11}\b"#,
+            options: .regularExpression
+        ) != nil || (query.contains("計算") && ["ズレ", "ずれ", "不一致", "誤差"].contains(where: query.contains))
+        var suggestion: Self = []
+        if namesFiles || (media != .all && namesOtherExtensions) {
+            suggestion.insert(.files)
+        }
+        if namesOtherExtensions {
+            suggestion.insert(.otherExtensions)
+        }
+        return suggestion
+    }
+}
+
 @MainActor
 final class SearchModel: ObservableObject {
     @Published var query = ""
@@ -39,16 +87,96 @@ final class SearchModel: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var stage: String?
     @Published var message: String?
+    @Published private(set) var moreImagesError: String?
+    @Published private var visualCursor: SearchVisualCursor?
     private var requestID = UUID()
     private var activeCancel: SearchCancellation?
     private var submittedQuery = ""
+    private var expandedQuery = ""
+    @Published private var expansion: SearchExpansion = []
+    @Published private var visibleCount = 10
 
     var displayedHits: [Hit] {
-        guard order != .relevance else { return hits }
-        return hits.sorted { a, b in
+        if order == .relevance {
+            return Array(hits.prefix(visibleCount))
+        }
+        let ordered = hits.sorted { a, b in
             let byName = a.url.lastPathComponent.localizedStandardCompare(b.url.lastPathComponent)
             if byName == .orderedSame { return a.path < b.path }
             return byName == (order == .nameAscending ? .orderedAscending : .orderedDescending)
+        }
+        return Array(ordered.prefix(visibleCount))
+    }
+
+    var hasMoreHits: Bool { hits.count > visibleCount }
+    var canContinueImages: Bool {
+        !busy && visualCursor != nil && query.trimmingCharacters(in: .whitespacesAndNewlines) == submittedQuery
+    }
+    var canShowMore: Bool { hasMoreHits || canContinueImages }
+
+    func showMoreHits() async {
+        if hasMoreHits {
+            visibleCount += 10
+            return
+        }
+        guard canContinueImages, let cursor = visualCursor else { return }
+        let id = UUID()
+        let cancel = SearchCancellation()
+        requestID = id
+        activeCancel = cancel
+        message = nil
+        moreImagesError = nil
+        stage = String(localized: "追加の画像を確認中…")
+        busy = true
+
+        do {
+            let page = try await Engine.shared.searchMoreImages(cursor: cursor, cancel: cancel) { [weak self] update in
+                Task { @MainActor in
+                    guard let self, self.requestID == id, self.busy else { return }
+                    self.stage = Self.progressLabel(update)
+                }
+            }
+            guard requestID == id else { return }
+            visualCursor = page.visualCursor
+            let previousCount = hits.count
+            mergeAdditionalHits(page.hits)
+            if hits.count > previousCount { visibleCount += 10 }
+        } catch is CancellationError {
+            guard requestID == id else { return }
+        } catch {
+            guard requestID == id else { return }
+            moreImagesError = error.localizedDescription
+        }
+        guard requestID == id else { return }
+        stage = nil
+        activeCancel = nil
+        busy = false
+        showEmptyMessage()
+    }
+
+    private func mergeAdditionalHits(_ additions: [Hit]) {
+        guard !additions.isEmpty else { return }
+        var combined = hits
+        var positions = Dictionary(hits.enumerated().map { ($1.path, $0) }, uniquingKeysWith: { first, _ in first })
+        for hit in additions {
+            if let index = positions[hit.path] {
+                if hit.score > combined[index].score { combined[index] = hit }
+            } else {
+                positions[hit.path] = combined.count
+                combined.append(hit)
+            }
+        }
+        hits = combined.enumerated().sorted {
+            if $0.element.score != $1.element.score { return $0.element.score > $1.element.score }
+            return $0.offset < $1.offset
+        }.map(\.element)
+    }
+
+    private func showEmptyMessage() {
+        if hits.isEmpty {
+            message = visualCursor == nil
+                ? String(localized: "この範囲で「\(submittedQuery)」に一致するファイルはありません")
+                : String(localized: "確認した画像では「\(submittedQuery)」に一致するものはありません")
         }
     }
 
@@ -60,11 +188,15 @@ final class SearchModel: ObservableObject {
         stage = nil
         if !keepHits {
             hits = []
+            visualCursor = nil
+            moreImagesError = nil
+        } else if visualCursor != nil {
+            showEmptyMessage()
         }
     }
 
     private func applyUpdate(id: UUID, update: SearchProgress) {
-        guard requestID == id else { return }
+        guard requestID == id, busy else { return }
         hits = update.hits
         stage = Self.progressLabel(update)
     }
@@ -81,11 +213,64 @@ final class SearchModel: ObservableObject {
             String(localized: "AIで候補を確認中… (\(update.done)/\(update.total))")
         case "意味検索で照合中…":
             String(localized: "意味検索で照合中…")
+        case "追加ファイルを検索中…":
+            String(localized: "追加ファイルを検索中…")
+        case "画像の内容を確認中…":
+            String(localized: "画像の内容を確認中… (\(update.done)/\(update.total))")
         case "検索インデックスを作成中…":
             String(localized: "検索インデックスを作成中… (\(update.done)/\(update.total))")
         default:
             nil
         }
+    }
+
+    fileprivate func expansionSuggestion(alwaysIncludeOtherExtensions: Bool) -> SearchExpansion {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+        var suggestion = SearchExpansion.suggested(for: q, media: media)
+        if q == expandedQuery {
+            suggestion.subtract(expansion)
+        }
+        let scopeIncludesExtras = suggestion.contains(.files) || (q == expandedQuery && expansion.contains(.files))
+            || (media == .all && !SearchExpansion.hasMediaHint(q))
+        if alwaysIncludeOtherExtensions && scopeIncludesExtras {
+            suggestion.remove(.otherExtensions)
+        }
+        return suggestion
+    }
+
+    fileprivate func expand(_ additions: SearchExpansion) async {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q != expandedQuery {
+            expansion = []
+            expandedQuery = q
+        }
+        expansion.formUnion(additions)
+        if additions.contains(.files), media != .all {
+            media = .all
+        } else {
+            await search()
+        }
+    }
+
+    func resetExpansionForNewQuery() {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q != submittedQuery && visualCursor != nil {
+            visualCursor = nil
+            moreImagesError = nil
+            stop()
+        }
+        if !expansion.isEmpty, q != expandedQuery {
+            expansion = []
+            expandedQuery = ""
+        }
+    }
+
+    func changeMedia() async {
+        if media != .all {
+            expansion.remove(.files)
+        }
+        await search()
     }
 
     func search() async {
@@ -94,35 +279,44 @@ final class SearchModel: ObservableObject {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let id = UUID()
         requestID = id
+        visibleCount = 10
         hits = []
         stage = nil
         message = nil
+        visualCursor = nil
+        moreImagesError = nil
         busy = !q.isEmpty
         guard busy else { return }
 
         let cancel = SearchCancellation()
         activeCancel = cancel
         submittedQuery = q
+        let expansion = q == expandedQuery ? self.expansion : []
 
         do {
             let results = try await Engine.shared.searchStream(
                 query: q,
-                limit: 30,
+                limit: 50,
                 folder: folder,
                 media: media == .all ? nil : media.rawValue,
                 includeFolders: includeFolders,
+                includeFiles: expansion.contains(.files),
+                includeOtherExtensions: expansion.contains(.otherExtensions),
                 cancel: cancel
             ) { [weak self] update in
                 Task { @MainActor in self?.applyUpdate(id: id, update: update) }
             }
             guard requestID == id else { return }
-            hits = results
+            hits = results.hits
+            if q == query.trimmingCharacters(in: .whitespacesAndNewlines) {
+                visualCursor = results.visualCursor
+            }
             stage = nil
             activeCancel = nil
             AppState.shared.searchModelLoaded = true
             AppState.shared.searchModelLoading = false
             AppState.shared.refresh()
-            if hits.isEmpty { message = String(localized: "この範囲で「\(q)」に一致するファイルはありません") }
+            showEmptyMessage()
         } catch is CancellationError {
             guard requestID == id else { return }
             stage = nil
@@ -141,6 +335,9 @@ final class SearchModel: ObservableObject {
     func clear() {
         stop(keepHits: false)
         query = ""
+        submittedQuery = ""
+        expandedQuery = ""
+        expansion = []
         includeFolders = false
         message = nil
     }
@@ -172,12 +369,33 @@ struct SearchView: View {
     @FocusState private var focused: Bool
     @State private var choosingFolder = false
 
+    private var moreHitsButton: some View {
+        Button("もっと見る") { Task { await model.showMoreHits() } }
+            .help(model.hasMoreHits
+                ? String(localized: "検索結果を10件表示")
+                : String(localized: "未確認の画像を最大40枚追加で調べます"))
+    }
+
     private static let sampleQueries = [
         String(localized: "請求書"),
         String(localized: "スクリーンショット"),
         String(localized: "会議メモ"),
         String(localized: "海の写真"),
     ]
+
+    @ViewBuilder
+    private func expansionButton(_ expansion: SearchExpansion) -> some View {
+        let button = Button {
+            Task { await model.expand(expansion) }
+        } label: {
+            Label(expansion.label, systemImage: "magnifyingglass")
+        }
+        if #available(macOS 26.0, *) {
+            button.buttonStyle(.glass).buttonBorderShape(.capsule)
+        } else {
+            button.buttonStyle(.bordered).buttonBorderShape(.capsule)
+        }
+    }
 
     private var selectedHit: Hit? {
         guard let selection else { return model.displayedHits.first }
@@ -388,6 +606,11 @@ struct SearchView: View {
                         Button("検索対象フォルダを変更…") { Windows.shared.showSettings() }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                        if model.canContinueImages {
+                            moreHitsButton
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                        }
                         if model.folder != nil {
                             Button("登録済みすべてで探す") { model.folder = nil }
                                 .buttonStyle(.bordered)
@@ -467,8 +690,15 @@ struct SearchView: View {
                     }
 
                     HStack(spacing: 0) {
-                        List(model.displayedHits, selection: $selection) { hit in
-                            HitRow(hit: hit)
+                        List(selection: $selection) {
+                            ForEach(model.displayedHits) { hit in
+                                HitRow(hit: hit).tag(hit.id)
+                            }
+                            if model.canShowMore {
+                                moreHitsButton
+                                    .frame(maxWidth: .infinity)
+                                    .listRowSeparator(.hidden)
+                            }
                         }
                         .contextMenu(forSelectionType: Hit.ID.self) { ids in
                             if let hit = model.hits.first(where: { ids.contains($0.id) }) {
@@ -481,9 +711,11 @@ struct SearchView: View {
                                 } else {
                                     Button("開く") { open(hit) }
                                     Button("Finderで表示") { reveal(hit) }
-                                    Divider()
-                                    Button("名前を付け直す…") { Windows.shared.showRename([hit.url]) }
-                                    Button("元の名前に戻す") { model.restore(hit) }
+                                    if !hit.isExtra {
+                                        Divider()
+                                        Button("名前を付け直す…") { Windows.shared.showRename([hit.url]) }
+                                        Button("元の名前に戻す") { model.restore(hit) }
+                                    }
                                 }
                             }
                         } primaryAction: { ids in
@@ -536,26 +768,40 @@ struct SearchView: View {
                     }
                 }
             }
+            if let error = model.moreImagesError {
+                Text(error).font(.caption).foregroundStyle(.secondary)
+                    .padding(.horizontal, 16).padding(.bottom, 8)
+            }
+            let expansion = model.expansionSuggestion(alwaysIncludeOtherExtensions: appState.searchOtherExtensions)
+            if !expansion.isEmpty {
+                expansionButton(expansion)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+            }
         }
         .frame(minWidth: 640, minHeight: 420)
         .onAppear {
             focused = true
             appState.refresh()
         }
-        .onChange(of: model.hits) { _, newHits in
-            if let sel = selection, newHits.contains(where: { $0.id == sel }) {
+        .onChange(of: model.displayedHits) { _, visibleHits in
+            if let sel = selection, visibleHits.contains(where: { $0.id == sel }) {
                 return
             }
-            selection = newHits.first?.id
+            selection = visibleHits.first?.id
         }
         .onChange(of: appState.showSearchFolders) { _, show in
             if !show && model.folder != nil {
                 model.folder = nil
             }
         }
+        .onChange(of: model.query) { _, _ in model.resetExpansionForNewQuery() }
         .onChange(of: model.folder) { _, _ in Task { await model.search() } }
-        .onChange(of: model.media) { _, _ in Task { await model.search() } }
+        .onChange(of: model.media) { _, _ in Task { await model.changeMedia() } }
         .onChange(of: model.includeFolders) { _, _ in Task { await model.search() } }
+        .onChange(of: appState.searchOtherExtensions) { _, _ in
+            if !model.query.isEmpty { Task { await model.search() } }
+        }
         .onKeyPress(.escape) {
             if !model.query.isEmpty {
                 model.clear()
@@ -602,6 +848,12 @@ struct HitRow: View {
                 Text(hit.url.lastPathComponent).lineLimit(1).truncationMode(.middle)
                 Text(hit.url.deletingLastPathComponent().path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                if let snippet = hit.snippet {
+                    Text(snippet)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
             Spacer()
             if hit.isWeak {
@@ -695,6 +947,12 @@ private struct HitInspector: View {
                         .textSelection(.enabled)
                 }
 
+                if let snippet = hit.snippet {
+                    Text(snippet)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                }
+
                 HStack(spacing: 6) {
                     Text(kindLabel)
                         .font(.caption2.weight(.semibold))
@@ -746,11 +1004,13 @@ private struct HitInspector: View {
                                 .frame(maxWidth: .infinity)
                         }
 
-                        HStack(spacing: 8) {
-                            Button("名前を付け直す", action: rename)
-                                .frame(maxWidth: .infinity)
-                            Button("元に戻す", action: restore)
-                                .frame(maxWidth: .infinity)
+                        if !hit.isExtra {
+                            HStack(spacing: 8) {
+                                Button("名前を付け直す", action: rename)
+                                    .frame(maxWidth: .infinity)
+                                Button("元に戻す", action: restore)
+                                    .frame(maxWidth: .infinity)
+                            }
                         }
                     }
                 }

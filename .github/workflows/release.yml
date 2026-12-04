@@ -26,6 +26,7 @@ jobs:
           Copy-Item target/release/namelia-gui.exe "$out/Namelia.exe"
           Copy-Item target/release/namelia.exe "$out/namelia-cli.exe"
           Copy-Item packaging/models/namelia-450m-ocr-role-lora.gguf "$out/namelia-450m-ocr-role-lora.gguf"
+          Copy-Item packaging/models/namelia-d1-ja-visual-lora.gguf "$out/namelia-d1-ja-visual-lora.gguf"
           Copy-Item packaging/models/LFM-OPEN-LICENSE.txt "$out/LFM-OPEN-LICENSE.txt"
           $zip = "llama.zip"
           Invoke-WebRequest "https://github.com/ggml-org/llama.cpp/releases/download/$env:LLAMA_TAG/llama-$env:LLAMA_TAG-bin-win-cpu-x64.zip" -OutFile $zip

@@ -4,7 +4,7 @@ use crate::config::{log_path, support_dir, Config};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -88,10 +88,20 @@ struct Server {
     child: Child,
     port: u16,
     key: String,
+    pid_file: PathBuf,
+}
+
+#[derive(Default)]
+struct ServerState {
+    server: Option<Server>,
+    generation: u64,
+    closed: bool,
 }
 
 pub struct ModelManager {
-    server: Mutex<Option<Server>>,
+    server: Mutex<ServerState>,
+    // Serialize startups while leaving the child handle available for cancellation.
+    startup: Mutex<()>,
     last_used: Mutex<Instant>,
     agent: ureq::Agent,
     purpose: Purpose,
@@ -201,7 +211,8 @@ impl ModelManager {
             active: AtomicUsize::new(0),
             loaded: AtomicBool::new(false),
             loading: AtomicBool::new(false),
-            server: Mutex::new(None),
+            server: Mutex::new(ServerState::default()),
+            startup: Mutex::new(()),
             last_used: Mutex::new(Instant::now()),
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(5))
@@ -233,23 +244,29 @@ impl ModelManager {
             Purpose::Embeddings => (None, 1, 4096, 0),
         };
         let gpu_layers = if self.purpose == Purpose::Embeddings { 0 } else { cfg.model.gpu_layers };
-        let adapter = (self.purpose == Purpose::Titles).then(|| cfg.title_adapter()).flatten();
+        let adapter = match self.purpose {
+            Purpose::Titles => cfg.title_adapter(),
+            Purpose::Decisions => cfg.decision_adapter(),
+            Purpose::Embeddings => None,
+        };
         let key = format!("{spec:?}|{slots}|{ctx}|{requested_port}|{}|{gpu_layers}|{:?}|{:?}|{adapter:?}",
             cfg.model.llama_server, cfg.model.threads, cfg.search_embedding_gguf);
-        let mut guard = self.server.lock().unwrap();
-        if let Some(server) = guard.as_mut() {
-            if server.key == key && matches!(server.child.try_wait(), Ok(None)) {
-                return Ok(server.port);
+        let generation = self.server.lock().unwrap().generation;
+        let _startup = self.startup.lock().unwrap();
+        {
+            let mut state = self.server.lock().unwrap();
+            Self::check_generation(&state, generation)?;
+            if let Some(server) = state.server.as_mut() {
+                if server.key == key && matches!(server.child.try_wait(), Ok(None)) {
+                    *self.last_used.lock().unwrap() = Instant::now();
+                    return Ok(server.port);
+                }
+                self.stop_child(state.server.take(), false);
             }
-            self.loaded.store(false, Ordering::Relaxed);
-            let _ = server.child.kill();
-            let _ = server.child.wait();
-            *guard = None;
+            self.loading.store(true, Ordering::Relaxed);
         }
-        self.loading.store(true, Ordering::Relaxed);
         let _reset_loading = ResetLoading(&self.loading);
         let pid_file = self.pid_file();
-        kill_stale(&pid_file);
         let port = if requested_port == 0 { free_port()? } else { requested_port };
         let server_path = llama_server_path(cfg);
         #[cfg(windows)]
@@ -283,13 +300,14 @@ impl ModelManager {
         if self.purpose == Purpose::Titles {
             cmd.args(["--reasoning", "off"]);
         }
-        let batch = match adapter {
-            Some(adapter) => {
-                cmd.arg("--lora").arg(adapter);
-                512
-            }
-            None if self.purpose == Purpose::Titles => 4096,
-            None => ctx,
+        if let Some(adapter) = &adapter {
+            cmd.arg("--lora").arg(adapter);
+        }
+        // d1 reads each question bidirectionally, so a whole question must fit in one batch.
+        let batch = match (&adapter, self.purpose) {
+            (_, Purpose::Decisions | Purpose::Embeddings) => ctx,
+            (Some(_), Purpose::Titles) => 512,
+            (None, Purpose::Titles) => 4096,
         };
         cmd.args([
             "-c",
@@ -314,14 +332,20 @@ impl ModelManager {
         cmd.stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
-        let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "could not start `{}` — {}",
-                llama_server_path(cfg).display(),
-                if cfg!(windows) { "reinstall Namelia (llama\\llama-server.exe is missing)" } else { "reinstall Namelia (Namelia.app/Contents/MacOS/llama/llama-server is missing), or install llama.cpp >= v1.0.0" }
-            )
-        })?;
-        let _ = std::fs::write(&pid_file, child.id().to_string());
+        {
+            let mut state = self.server.lock().unwrap();
+            Self::check_generation(&state, generation)?;
+            kill_stale(&pid_file);
+            let child = cmd.spawn().with_context(|| {
+                format!(
+                    "could not start `{}` — {}",
+                    server_path.display(),
+                    if cfg!(windows) { "reinstall Namelia (llama\\llama-server.exe is missing)" } else { "reinstall Namelia (Namelia.app/Contents/MacOS/llama/llama-server is missing), or install llama.cpp >= v1.0.0" }
+                )
+            })?;
+            let _ = std::fs::write(&pid_file, child.id().to_string());
+            state.server = Some(Server { child, port, key, pid_file });
+        }
 
         let startup = (|| -> Result<()> {
             let timeout = if self.purpose == Purpose::Embeddings {
@@ -329,17 +353,22 @@ impl ModelManager {
             } else {
                 cfg.model.startup_timeout_secs
             };
-            let deadline = Instant::now() + Duration::from_secs(timeout);
+            let started = Instant::now();
             let health = format!("http://127.0.0.1:{port}/health");
             let mut poll = Duration::from_millis(25);
             loop {
-                if let Some(status) = child.try_wait()? {
+                let status = {
+                    let mut state = self.server.lock().unwrap();
+                    Self::check_generation(&state, generation)?;
+                    state.server.as_mut().context("model server stopped")?.child.try_wait()?
+                };
+                if let Some(status) = status {
                     bail!("llama-server exited ({status}).\n{}", log_tail(&log_file));
                 }
                 if self.agent.get(&health).timeout(Duration::from_secs(2)).call().is_ok_and(|r| r.status() == 200) {
                     break;
                 }
-                if Instant::now() > deadline {
+                if started.elapsed() >= Duration::from_secs(timeout) {
                     bail!("llama-server did not become ready in time.\n{}", log_tail(&log_file));
                 }
                 std::thread::sleep(poll);
@@ -347,7 +376,7 @@ impl ModelManager {
             }
             if self.purpose == Purpose::Decisions {
                 let models: Value = self.agent.get(&format!("http://127.0.0.1:{port}/v1/models"))
-                    .call().map_err(|e| anyhow!("{e}"))?.into_json()?;
+                    .timeout(Duration::from_secs(2)).call().map_err(|e| anyhow!("{e}"))?.into_json()?;
                 let decisions = models["data"].as_array().into_iter().flatten().any(|m| {
                     m["architecture"]["output_modalities"].as_array().into_iter().flatten().any(|x| x == "decisions")
                 });
@@ -357,16 +386,22 @@ impl ModelManager {
             }
             Ok(())
         })();
+        let mut state = self.server.lock().unwrap();
+        Self::check_generation(&state, generation)?;
         if let Err(error) = startup {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&pid_file);
+            self.stop_child(state.server.take(), false);
             return Err(error);
         }
-        *guard = Some(Server { child, port, key });
         self.loaded.store(true, Ordering::Relaxed);
         *self.last_used.lock().unwrap() = Instant::now();
         Ok(port)
+    }
+
+    fn check_generation(state: &ServerState, generation: u64) -> Result<()> {
+        if state.closed || state.generation != generation {
+            bail!("model startup cancelled");
+        }
+        Ok(())
     }
 
     /// Warm up / download the model.
@@ -429,27 +464,39 @@ impl ModelManager {
         result
     }
 
-    /// Release an idle server, without interrupting concurrent requests.
+    /// Release an idle server, without waiting for startup or interrupting requests.
     pub fn reap_idle(&self, cfg: &Config) {
-        if self.active.load(Ordering::SeqCst) != 0 { return; }
-        let mut server = self.server.lock().unwrap();
+        if self.active.load(Ordering::SeqCst) != 0 || self.is_loading() { return; }
+        let Ok(mut state) = self.server.try_lock() else { return };
         if self.active.load(Ordering::SeqCst) == 0
+            && !self.is_loading()
             && self.last_used.lock().unwrap().elapsed() >= Duration::from_secs(cfg.model.idle_unload_secs)
         {
-            self.stop(server.take());
+            self.stop_child(state.server.take(), true);
         }
     }
 
     pub fn shutdown(&self) {
-        let mut server = self.server.lock().unwrap();
-        self.stop(server.take());
+        self.cancel_server(false);
     }
 
-    fn stop(&self, server: Option<Server>) {
+    pub(crate) fn close(&self) {
+        self.cancel_server(true);
+    }
+
+    fn cancel_server(&self, close: bool) {
+        let mut state = self.server.lock().unwrap();
+        state.generation = state.generation.wrapping_add(1);
+        state.closed |= close;
+        let graceful = close && self.is_loaded();
+        self.stop_child(state.server.take(), graceful);
+    }
+
+    fn stop_child(&self, server: Option<Server>, graceful: bool) {
         if let Some(mut server) = server {
             self.loaded.store(false, Ordering::Relaxed);
             #[cfg(unix)]
-            {
+            if graceful && matches!(server.child.try_wait(), Ok(None)) {
                 crate::platform::terminate(server.child.id());
                 let t = Instant::now();
                 while t.elapsed() < Duration::from_secs(3) {
@@ -457,16 +504,50 @@ impl ModelManager {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
+            #[cfg(not(unix))]
+            let _ = graceful;
             let _ = server.child.kill();
             let _ = server.child.wait();
-            let _ = std::fs::remove_file(self.pid_file());
+            let _ = std::fs::remove_file(server.pid_file);
         }
     }
-
 }
 
 impl Drop for ModelManager {
     fn drop(&mut self) {
-        self.shutdown();
+        self.close();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_child_is_not_idle_reaped_and_shutdown_does_not_wait_for_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("test-server.pid");
+        let child = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let pid = child.id();
+        std::fs::write(&pid_file, pid.to_string()).unwrap();
+        let manager = ModelManager::new();
+        let startup = manager.startup.lock().unwrap();
+        manager.loading.store(true, Ordering::Relaxed);
+        manager.server.lock().unwrap().server = Some(Server {
+            child,
+            port: 0,
+            key: String::new(),
+            pid_file: pid_file.clone(),
+        });
+        let mut cfg = Config::default();
+        cfg.model.idle_unload_secs = 0;
+        manager.reap_idle(&cfg);
+        assert!(crate::platform::process_alive(pid));
+
+        manager.shutdown();
+        assert!(!crate::platform::process_alive(pid));
+        assert!(!pid_file.exists());
+        assert!(ModelManager::check_generation(&manager.server.lock().unwrap(), 0).is_err());
+        drop(startup);
     }
 }

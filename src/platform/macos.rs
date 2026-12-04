@@ -6,6 +6,44 @@ use std::process::Stdio;
 
 pub use crate::ocr::recognize as ocr;
 
+pub(crate) fn physical_memory() -> (Option<u64>, Option<u64>) {
+    let mut bytes = 0_u64;
+    let mut size = std::mem::size_of::<u64>();
+    let sysctl_result = unsafe {
+        libc::sysctlbyname(c"hw.memsize".as_ptr(), (&mut bytes as *mut u64).cast(),
+                          &mut size, std::ptr::null_mut(), 0)
+    };
+    let total = (sysctl_result == 0 && size == std::mem::size_of::<u64>() && bytes > 0).then_some(bytes);
+    (total, available_physical_memory())
+}
+
+#[allow(deprecated)]
+fn available_physical_memory() -> Option<u64> {
+    extern "C" {
+        fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> libc::kern_return_t;
+    }
+
+    let mut stats = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    let host = unsafe { libc::mach_host_self() };
+    let result = unsafe {
+        let result = libc::host_statistics64(host, libc::HOST_VM_INFO64, stats.as_mut_ptr().cast(), &mut count);
+        mach_port_deallocate(libc::mach_task_self(), host);
+        result
+    };
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let required_count = (std::mem::offset_of!(libc::vm_statistics64, external_page_count)
+        + std::mem::size_of::<libc::natural_t>()) / std::mem::size_of::<libc::integer_t>();
+    if result != libc::KERN_SUCCESS || (count as usize) < required_count || page_size <= 0 {
+        return None;
+    }
+    let stats = unsafe { stats.assume_init() };
+    // Count free pages once, plus an estimate of the inactive file cache that can be reclaimed.
+    let available_pages = u64::from(stats.free_count)
+        + u64::from(stats.inactive_count.min(stats.external_page_count));
+    Some(available_pages * page_size as u64)
+}
+
 /// Naming frame sampler (AVFoundation).
 pub fn sample_video(src: &Path, count: usize, max: u32, dir: &Path) -> Result<Vec<crate::video::Frame>> {
     crate::video::frames(src, count, max, dir)
@@ -149,7 +187,12 @@ pub fn system_is_japanese() -> bool {
 }
 
 pub fn process_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    if pid == 0 {
+        return false;
+    }
+    (unsafe { libc::kill(pid, 0) == 0 })
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 pub fn process_name(pid: u32) -> Option<String> {
@@ -159,8 +202,11 @@ pub fn process_name(pid: u32) -> Option<String> {
 
 /// Ask a process to exit (SIGTERM).
 pub fn terminate(pid: u32) {
-    unsafe {
-        libc::kill(pid as i32, libc::SIGTERM);
+    let Ok(pid) = i32::try_from(pid) else { return };
+    if pid > 0 {
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
     }
 }
 

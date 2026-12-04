@@ -191,8 +191,7 @@ fn audio_windows(duration: f64, focus: f64) -> Vec<(f64, f64)> {
 pub fn audio_parts(src: &Path, dir: &Path, focus: f64) -> Vec<String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use std::process::Stdio;
-    let duration = crate::media::video_duration(src)
-        .filter(|d| d.is_finite() && *d > 0.0).unwrap_or(7.0);
+    let duration = crate::media::video_duration(src).filter(|d| d.is_finite() && *d > 0.0);
     // Without FFmpeg, macOS decodes the audio track with Core Audio (afconvert) and we cut
     // the same windows out of it.
     #[cfg(target_os = "macos")]
@@ -206,14 +205,16 @@ pub fn audio_parts(src: &Path, dir: &Path, focus: f64) -> Vec<String> {
             .status()
             .is_ok_and(|s| s.success());
         let Some(wav) = ok.then(|| std::fs::read(&full).ok()).flatten() else { return vec![] };
-        return audio_windows(duration, focus)
+        let Some(pcm) = wav_data(&wav) else { return vec![] };
+        let seconds = pcm.len() as f64 / 32_000.0;
+        return audio_windows(seconds, focus)
             .into_iter()
             .filter_map(|(start, len)| crate::document::cut_wav(&wav, start, len))
             .filter(|b| audible_wav(b))
             .map(|b| STANDARD.encode(b))
             .collect();
     }
-    let windows = audio_windows(duration, focus);
+    let windows = audio_windows(duration.unwrap_or(7.0), focus);
     let extract = |i: usize, start: f64, duration: f64| -> Option<String> {
         let file = dir.join(format!("audio_{i}.wav"));
         let status = crate::platform::command("ffmpeg")
@@ -249,24 +250,24 @@ pub fn audio_parts(src: &Path, dir: &Path, focus: f64) -> Vec<String> {
 }
 
 // FFmpeg writes a 16-bit mono PCM WAV. Ignore headers and silent tracks.
-pub fn audible_wav(bytes: &[u8]) -> bool {
-    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return false;
-    }
-    let mut chunks = &bytes[12..];
+pub(crate) fn wav_data(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" { return None; }
+    let mut chunks = bytes.get(12..)?;
     while let Some(header) = chunks.get(..8) {
-        let size = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-        let Some(data) = chunks[8..].get(..size) else { return false };
-        if &header[..4] == b"data" {
-            return data.chunks_exact(2)
-                .filter(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs() > 164)
-                .take(160)
-                .count() == 160;
-        }
-        let Some(rest) = chunks[8..].get(size.saturating_add(size % 2)..) else { return false };
-        chunks = rest;
+        let size = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+        let body = &chunks[8..];
+        let data = body.get(..size)?;
+        if &header[..4] == b"data" { return Some(data); }
+        chunks = body.get(size.checked_add(size % 2)?..)?;
     }
-    false
+    None
+}
+
+pub fn audible_wav(bytes: &[u8]) -> bool {
+    wav_data(bytes).is_some_and(|data| data.chunks_exact(2)
+        .filter(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs() > 164)
+        .take(160)
+        .count() == 160)
 }
 
 #[cfg(test)]
@@ -282,6 +283,14 @@ mod title_tests {
             sample.copy_from_slice(&400i16.to_le_bytes());
         }
         assert!(audible_wav(&wav));
+    }
+
+    #[test]
+    fn reads_riff_chunks_instead_of_searching_for_the_word_data() {
+        let wav = b"RIFF\x00\x00\x00\x00WAVEJUNK\x05\x00\x00\x00data!\x00data\x02\x00\x00\x00\x34\x12";
+        assert_eq!(wav_data(wav), Some(&b"\x34\x12"[..]));
+        assert_eq!(wav_data(&wav[..wav.len() - 1]), None);
+        assert_eq!(wav_data(b"RIFF\x00\x00\x00\x00WAVEdata"), None);
     }
 
     #[test]

@@ -18,6 +18,7 @@ const MANIFEST_NAME: &str = "Namelia-update.json";
 const MAX_METADATA: u64 = 2 * 1024 * 1024;
 const MAX_ARCHIVE: u64 = 1024 * 1024 * 1024;
 const HELPER_PREFIX: &str = "namelia-updater-";
+const PARENT_STAMP: &str = "NAMELIA_UPDATE_PARENT_STAMP";
 #[cfg(windows)]
 const HELPER_NAME: &str = "namelia-update.exe";
 #[cfg(not(windows))]
@@ -431,6 +432,7 @@ fn work_dir(root: &Path) -> Result<TempDir> {
 pub fn prepare(tag: &str, root: &Path, parent_pid: u32) -> Result<()> {
     let p = platform().context("このOSではアプリ内更新を利用できません")?;
     managed_install(p, root)?;
+    let parent_stamp = process_stamp(parent_pid)?.context("更新対象のNameliaが起動していません")?;
     let release = release()?;
     ensure!(newer(&release)? && release.tag_name == tag, "公開されているバージョンが変わりました。更新を確認し直してください。");
     let work = work_dir(root)?;
@@ -461,7 +463,7 @@ pub fn prepare(tag: &str, root: &Path, parent_pid: u32) -> Result<()> {
         use std::os::windows::process::CommandExt;
         process.creation_flags(CREATE_NO_WINDOW);
     }
-    process.arg("update-apply")
+    process.env(PARENT_STAMP, parent_stamp.to_string()).arg("update-apply")
         .arg(parent_pid.to_string()).arg(root).arg(work.path()).arg(helper_dir.path())
         .current_dir(work.path().parent().context("更新の作業フォルダが不明です")?)
         .stdin(Stdio::null()).stdout(output.try_clone()?).stderr(output)
@@ -471,28 +473,79 @@ pub fn prepare(tag: &str, root: &Path, parent_pid: u32) -> Result<()> {
     Ok(())
 }
 
-fn wait_for_exit(pid: u32) -> Result<()> {
+#[cfg(target_os = "macos")]
+fn process_stamp(pid: u32) -> Result<Option<u64>> {
+    let pid = i32::try_from(pid)?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let read = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) };
+    if read != size {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+    let info = unsafe { info.assume_init() };
+    Ok((info.pbi_status != libc::SZOMB)
+        .then_some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec))
+}
+
+#[cfg(windows)]
+fn windows_process_stamp(handle: windows::Win32::Foundation::HANDLE) -> Result<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let (mut creation, mut exit, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)?; }
+    Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+#[cfg(windows)]
+fn with_windows_process<T>(
+    pid: u32,
+    operation: impl FnOnce(windows::Win32::Foundation::HANDLE) -> Result<T>,
+) -> Result<Option<T>> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+    let handle = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => handle,
+        Err(error) if error.code() == windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let result = operation(handle);
+    let close = unsafe { CloseHandle(handle) };
+    let value = result?;
+    close?;
+    Ok(Some(value))
+}
+
+#[cfg(windows)]
+fn process_stamp(pid: u32) -> Result<Option<u64>> {
+    with_windows_process(pid, windows_process_stamp)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn process_stamp(_pid: u32) -> Result<Option<u64>> {
+    Ok(None)
+}
+
+fn wait_for_exit(pid: u32, stamp: u64) -> Result<()> {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
-        use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
-        // OpenProcess waits for the specific process object, including across PID reuse.
-        let handle = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
-            Ok(handle) => handle,
-            Err(error) if error.code() == windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let waited = unsafe { WaitForSingleObject(handle, 60_000) };
-        unsafe { CloseHandle(handle)? };
-        ensure!(waited == WAIT_OBJECT_0, "Nameliaの終了を待ちきれませんでした");
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        with_windows_process(pid, |handle| {
+            if windows_process_stamp(handle)? == stamp {
+                let waited = unsafe { WaitForSingleObject(handle, 60_000) };
+                ensure!(waited == WAIT_OBJECT_0, "Nameliaの終了を待ちきれませんでした");
+            }
+            Ok(())
+        })?;
     }
     #[cfg(unix)]
     {
         let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if unsafe { libc::kill(pid.try_into()?, 0) } != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                break;
-            }
+        while process_stamp(pid)? == Some(stamp) {
             ensure!(Instant::now() < deadline, "Nameliaの終了を待ちきれませんでした");
             std::thread::sleep(Duration::from_millis(150));
         }
@@ -572,8 +625,13 @@ pub fn apply(pid: u32, root: &Path, work: &Path, helper_dir: &Path) -> Result<()
         && work.parent() == root.parent()
         && work.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with(".namelia-update-"))
         && work_meta.is_dir() && !is_link(&work_meta), "更新の作業フォルダが不正です");
-    if let Err(error) = wait_for_exit(pid) {
+    let waited = std::env::var(PARENT_STAMP).ok().and_then(|value| value.parse::<u64>().ok())
+        .context("更新対象のプロセスを確認できません")
+        .and_then(|stamp| wait_for_exit(pid, stamp));
+    if let Err(error) = waited {
         crate::platform::notify("Nameliaを更新できませんでした", &format!("{error:#}"));
+        let _ = fs::remove_dir_all(work);
+        cleanup_helper(&helper_dir);
         return Err(error);
     }
     if let Err(error) = managed_install(p, root).and_then(|()| replace(p, root, work)) {
@@ -584,14 +642,16 @@ pub fn apply(pid: u32, root: &Path, work: &Path, helper_dir: &Path) -> Result<()
         return Err(error);
     }
     let _ = fs::remove_dir_all(work);
-    #[cfg(unix)]
-    let _ = fs::remove_dir_all(helper_dir);
-    #[cfg(windows)]
-    {
-        // The loaded image cannot be deleted yet. Remove it after this helper has exited.
-        let _ = windows_cleanup(&helper_dir);
-    }
+    cleanup_helper(&helper_dir);
     Ok(())
+}
+
+fn cleanup_helper(dir: &Path) {
+    #[cfg(unix)]
+    let _ = fs::remove_dir_all(dir);
+    #[cfg(windows)]
+    // The loaded image cannot be deleted until this updater has exited.
+    let _ = windows_cleanup(dir);
 }
 
 #[cfg(windows)]
@@ -615,6 +675,19 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::io::Write;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn update_wait_handles_a_reaped_child_and_a_different_process_identity() -> Result<()> {
+        let mut child = Command::new("/bin/sleep").arg("0.25").spawn()?;
+        let pid = child.id();
+        let stamp = process_stamp(pid)?.context("child did not start")?;
+        wait_for_exit(pid, stamp.wrapping_add(1))?;
+        assert!(child.try_wait()?.is_none());
+        wait_for_exit(pid, stamp)?;
+        assert!(child.wait()?.success());
+        wait_for_exit(pid, stamp)
+    }
 
     fn archive(path: &Path, files: &[(&str, &[u8])]) -> Result<()> {
         let mut zip = zip::ZipWriter::new(File::create(path)?);

@@ -4,18 +4,20 @@ Namelia for Windows
 画像・動画にAIで名前を付け、自然な言葉で検索できるアプリです。すべてこのPCの中で動きます。
 
 はじめかた
-1. このフォルダを好きな場所（例: ドキュメント\Namelia）に置き、Namelia.exe を開きます。
+1. 「Namelia-Windows-x64」フォルダを名前を変えず好きな場所（例: ドキュメント\Namelia-Windows-x64）に置き、Namelia.exe を開きます。
 2. Microsoft Visual C++ ランタイム（x64）が見つからない場合、ダウンロードするか確認します。
    「ダウンロード」を選ぶとMicrosoftの公式ダウンロードが開きます。取得したインストーラーを実行してください。
-3. 最初の命名・検索で、選択したモデルをダウンロードします。
-   設定の「命名モデル」で LFM2.5-VL-450M（軽量）を選ぶと、同梱のOCR補助LoRAを日本語の画像命名で利用します。
+3. 初めてホームを開いたときに、検索モデルをd1-2B（精度重視）かd1-omni-600M（速度・省メモリ重視）から選びます。あとから設定で変更できます。
+   最初の命名・検索で、必要なモデルをダウンロードします。既定の命名モデルLFM2.5-VL-450Mは、日本語の画像命名で同梱のOCR補助LoRAを利用します。
 4. 画面右下の通知領域に Namelia のアイコンが出ます。ウィンドウを閉じても動き続けます。
 
 できること
 - デスクトップ・ダウンロード・スクリーンショットのフォルダに増えた「Screenshot ...」「IMG_1234」などに自動で名前を付けます。
 - 画像・動画を右クリック →「Nameliaで名前を付ける…」で、AIの候補から名前を選べます。
   （Windows 11 では「その他のオプションを確認」の中にあります）
-- Ctrl + Alt + N で検索画面を開きます。namelia://search?q=海の写真 でも呼び出せます。
+- 検索・設定・変更の履歴は、それぞれ別のウィンドウで開きます。ホームの下部や通知領域のメニューから開けます。
+- Ctrl + Alt + N で検索ウィンドウを開きます。namelia://search?q=海の写真 でも呼び出せます。
+- 監視対象のファイルで拡張子だけを変更すると、対応形式なら中身も変換します（既定オン、元ファイルはバックアップ）。
 - 間違えたら「元の名前に戻す」でいつでも戻せます。
 
 動作環境
@@ -35,3 +37,4 @@ Namelia for Windows
 - llama.cpp (MIT License) — llama フォルダ
 - AI モデル LiquidAI d1 (LFM Open License v1.0) は初回起動時に Hugging Face から取得されます。
 - 450M用の学習済みOCR補助LoRA — namelia-450m-ocr-role-lora.gguf、LFM-OPEN-LICENSE.txt
+- d1-omni 600M用の日本語画像検索LoRA — namelia-d1-ja-visual-lora.gguf、LFM-OPEN-LICENSE.txt（学習データは THIRD_PARTY_NOTICES.txt）

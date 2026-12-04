@@ -71,6 +71,12 @@ enum Cmd {
         /// Also include matching folders alongside file hits.
         #[arg(long)]
         include_folders: bool,
+        /// Also search ordinary files outside the current media type.
+        #[arg(long)]
+        include_files: bool,
+        /// Include additional file extensions such as .log.
+        #[arg(long)]
+        include_other_extensions: bool,
         /// Reveal result N in Finder (records it as positive feedback).
         #[arg(long)]
         open: Option<usize>,
@@ -136,6 +142,8 @@ enum ConfigCmd {
     Set { key: String, value: String },
     /// Print the whole config as JSON.
     Json,
+    /// Report whether a fresh desktop profile needs a model choice and the memory recommendation.
+    SearchSetup,
     /// Replace the config with JSON read from stdin (validated), then reload the daemon.
     ApplyJson,
 }
@@ -168,6 +176,12 @@ fn run() -> Result<()> {
             {
                 return crate::gui::launch(crate::gui::Launch::default());
             }
+            #[cfg(all(windows, not(feature = "gui")))]
+            {
+                let status = crate::platform::command(gui_exe()?).status().context("launch Namelia")?;
+                anyhow::ensure!(status.success(), "Namelia exited with {status}");
+                return Ok(());
+            }
             #[allow(unreachable_code)]
             {
                 let core = Arc::new(Core::new()?);
@@ -177,26 +191,11 @@ fn run() -> Result<()> {
                 }
                 #[cfg(not(all(feature = "tray", target_os = "macos")))]
                 {
-                    daemon::spawn_background(core);
-                    loop {
-                        std::thread::park();
-                    }
+                    daemon::run_resident(core)?;
                 }
             }
         }
-        Cmd::Daemon => {
-            if daemon::client(&json!({"cmd": "status"})).is_some() {
-                bail!("another namelia daemon is already running");
-            }
-            let core = Arc::new(Core::new()?);
-            let c = core.clone();
-            std::thread::spawn(move || {
-                if let Err(e) = daemon::run_ipc(c.clone()) {
-                    c.log(format!("ipc: {e:#}"));
-                }
-            });
-            daemon::run_watch_loop(core)?;
-        }
+        Cmd::Daemon => daemon::run_resident(Arc::new(Core::new()?))?,
         Cmd::Name { files, apply, verbose, json: as_json } => {
             let mut local: Option<Core> = None;
             let mut out_json = Vec::new();
@@ -210,7 +209,7 @@ fn run() -> Result<()> {
                             Some(c) => c,
                             None => local.insert(Core::new()?),
                         };
-                        core.name_file(&f, apply).map(|(p, n)| daemon::name_json(&core.cfg(), &p, n))
+                        core.name_file(&f, apply).map(|(p, n)| daemon::name_json(&core.cfg_snapshot(), &p, n))
                     }
                 };
                 if as_json {
@@ -242,14 +241,14 @@ fn run() -> Result<()> {
                 eprintln!("(dry run — add --apply to rename)");
             }
         }
-        Cmd::Search { query, limit, folder, media, include_folders, open, json: as_json } => {
+        Cmd::Search { query, limit, folder, media, include_folders, include_files, include_other_extensions, open, json: as_json } => {
             let q = query.join(" ");
             if q.trim().is_empty() {
                 bail!("empty query");
             }
             let t = std::time::Instant::now();
             let folder = folder.map(|f| crate::fsutil::canon(&f)).transpose()?;
-            let scope = search::SearchScope { folder, media, include_folders };
+            let scope = search::SearchScope { folder, media, include_folders, include_files, include_other_extensions };
             let (hits, local) = match daemon::client(&json!({"cmd": "search", "query": q, "limit": limit, "scope": scope})) {
                 Some(r) => (serde_json::from_value::<Vec<serde_json::Value>>(r?["hits"].clone())?, None),
                 None => {
@@ -311,11 +310,15 @@ fn run() -> Result<()> {
                 if files.is_empty() {
                     bail!("give files to restore, or --last N");
                 }
+                let mut failures = Vec::new();
                 for f in files {
                     match core.restore_file(&f) {
                         Ok(to) => println!("{} → {}", f.display(), to.display()),
-                        Err(e) => eprintln!("{}: {e:#}", f.display()),
+                        Err(e) => failures.push(format!("{}: {e:#}", f.display())),
                     }
+                }
+                if !failures.is_empty() {
+                    bail!("{}", failures.join("\n"));
                 }
             }
         }
@@ -328,7 +331,8 @@ fn run() -> Result<()> {
             let out: Vec<_> = rows
                 .iter()
                 .map(|h| {
-                    let current = db.by_id(h.file_id).ok().flatten().map(|r| r.path).unwrap_or(h.to_path.clone());
+                    let row = db.by_id(h.file_id).ok().flatten();
+                    let (current, status) = crate::core::history_current_path(h, row.as_ref());
                     json!({
                         "id": h.id,
                         "action": h.action,
@@ -336,7 +340,7 @@ fn run() -> Result<()> {
                         "to": h.to_path.file_name().map(|n| n.to_string_lossy().to_string()),
                         "dir": h.to_path.parent(),
                         "current": current,
-                        "exists": current.exists(),
+                        "exists": status.is_ok(),
                         "ts": h.ts,
                         "undone": h.undone,
                     })
@@ -383,6 +387,7 @@ fn run() -> Result<()> {
             ConfigCmd::Show => print!("{}", toml::to_string_pretty(&Config::load()?)?),
             ConfigCmd::Path => println!("{}", config::config_path().display()),
             ConfigCmd::Json => println!("{}", serde_json::to_string(&Config::load()?)?),
+            ConfigCmd::SearchSetup => println!("{}", serde_json::to_string(&Config::load()?.search_setup())?),
             ConfigCmd::ApplyJson => {
                 let mut buf = String::new();
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;

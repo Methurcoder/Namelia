@@ -46,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if hasVisibleWindows { return true }
         Windows.shared.showGuide()
         return false
     }
@@ -68,8 +69,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        Engine.shared.stopDaemon()
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Task { @MainActor in
+            await Windows.shared.settingsStore.finishSaving()
+            await Engine.shared.stopDaemon()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }
 
@@ -82,6 +88,7 @@ final class AppState: ObservableObject {
     @Published var searchModelLoaded = false
     @Published var searchModelLoading = false
     @Published var showSearchFolders = true
+    @Published var searchOtherExtensions = false
     @Published var watchDirs: [String] = []
     @Published var engineReady = false
     @Published var statusLine = String(localized: "起動中…")
@@ -105,6 +112,7 @@ final class AppState: ObservableObject {
                 searchModelLoaded = s.searchModelLoaded ?? s.modelLoaded
                 searchModelLoading = s.searchModelLoading ?? false
                 showSearchFolders = s.showSearchFolders ?? true
+                searchOtherExtensions = s.searchOtherExtensions ?? false
                 watchDirs = s.watching ?? []
                 engineReady = true
                 let watching = s.paused ? String(localized: "一時停止中") : String(localized: "監視中")

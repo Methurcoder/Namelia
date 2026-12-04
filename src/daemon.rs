@@ -3,33 +3,40 @@
 //! desktop UI share one loaded model.
 use crate::config::{self, Config};
 use crate::core::Core;
-use crate::db::FileRow;
+use crate::db::{Db, IndexCandidate};
 use crate::media::Kind;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const QUIET: Duration = Duration::from_millis(1500);
+const WATCH_TICK: Duration = Duration::from_millis(300);
+const INDEX_RETRY: Duration = Duration::from_secs(60);
 
-fn make_watcher(core: &Core, tx: mpsc::Sender<PathBuf>) -> Result<notify::RecommendedWatcher> {
+enum WatchMessage {
+    Changed(PathBuf),
+    WorkerReady,
+}
+
+fn make_watcher(core: &Core, tx: mpsc::Sender<WatchMessage>) -> Result<notify::RecommendedWatcher> {
     let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res {
             if matches!(ev.kind, EventKind::Access(_)) {
                 return;
             }
             for p in ev.paths {
-                let _ = tx.send(p);
+                let _ = tx.send(WatchMessage::Changed(p));
             }
         }
     })?;
-    let cfg = core.cfg();
+    let cfg = core.cfg_snapshot();
     for d in &cfg.watch_dirs {
         if d.is_dir() {
             let mode = if cfg.recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
@@ -43,8 +50,9 @@ fn make_watcher(core: &Core, tx: mpsc::Sender<PathBuf>) -> Result<notify::Recomm
     Ok(w)
 }
 
-fn parent_pid() -> Option<i32> {
-    std::env::var("NAMELIA_PARENT_PID").ok()?.parse().ok()
+fn parent_pid() -> Option<u32> {
+    let pid: u32 = std::env::var("NAMELIA_PARENT_PID").ok()?.parse().ok()?;
+    (pid > 0 && pid <= i32::MAX as u32).then_some(pid)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +61,7 @@ enum IndexWork {
     ExtractContent,
 }
 
-fn classify_row_index_work(row: &FileRow, cfg: &Config) -> Option<(u8, IndexWork)> {
+fn classify_row_index_work(row: &IndexCandidate, cfg: &Config) -> Option<(u8, IndexWork)> {
     if !config::is_under_watch(cfg, &row.path) || crate::document::is_protected(&row.path) {
         return None;
     }
@@ -70,7 +78,7 @@ fn classify_row_index_work(row: &FileRow, cfg: &Config) -> Option<(u8, IndexWork
     };
     let work = if row.analyzed_at.is_none() {
         Some(IndexWork::ExtractContent)
-    } else if row.auto_name.is_none() {
+    } else if !row.auto_named {
         let ctx = row
             .naming_ctx
             .as_deref()
@@ -105,86 +113,92 @@ fn classify_row_index_work(row: &FileRow, cfg: &Config) -> Option<(u8, IndexWork
     Some((prio, work))
 }
 
-fn classify_content_index_candidates(
-    rows: &[FileRow],
-    cfg: &Config,
-    attempted: &HashSet<i64>,
-) -> Vec<(i64, PathBuf, IndexWork)> {
-    let mut items: Vec<(u8, i64, PathBuf, IndexWork)> = rows
-        .iter()
-        .filter(|row| !attempted.contains(&row.id))
-        .filter_map(|row| {
-            classify_row_index_work(row, cfg).map(|(prio, work)| (prio, row.id, row.path.clone(), work))
-        })
-        .collect();
-    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    items.into_iter().map(|(_, id, path, work)| (id, path, work)).collect()
+fn pending_index_item(
+    row: &IndexCandidate, cfg: &Config, retries: &HashMap<i64, Instant>, now: Instant,
+) -> Option<(u8, i64, IndexWork)> {
+    if retries.get(&row.id).is_some_and(|retry| *retry > now) {
+        return None;
+    }
+    classify_row_index_work(row, cfg).map(|(priority, work)| (priority, row.id, work))
+}
+
+fn collect_index_queue(
+    db: &Mutex<Db>, cfg: &Config, retries: &HashMap<i64, Instant>, now: Instant,
+) -> Result<Vec<(u8, i64, IndexWork)>> {
+    let mut before = None;
+    let mut queue = Vec::new();
+    loop {
+        let page = db.lock().unwrap().content_index_page(before)?;
+        let Some(last) = page.last() else { break };
+        before = Some(last.id);
+        queue.extend(page.iter().filter_map(|row| pending_index_item(row, cfg, retries, now)));
+    }
+    queue.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    Ok(queue)
 }
 
 pub fn spawn_content_indexer(core: Arc<Core>) {
     let _ = std::thread::Builder::new().name("content-index".into()).spawn(move || {
-        let mut attempted: HashSet<i64> = HashSet::new();
-        while !core.stopping.load(Ordering::Relaxed) {
-            if core.paused.load(Ordering::Relaxed) || !core.cfg().store_ocr_text {
+        let mut retries: HashMap<i64, Instant> = HashMap::new();
+        let mut next_retry: Option<Instant> = None;
+        while !core.stopping.load(Ordering::Acquire) {
+            let cfg = core.cfg_snapshot();
+            if core.paused.load(Ordering::Relaxed) || !cfg.store_ocr_text {
                 std::thread::sleep(Duration::from_secs(1));
                 continue;
             }
-            if !core.index_wake.swap(false, Ordering::AcqRel) {
+            let now = Instant::now();
+            if !core.index_wake.swap(false, Ordering::AcqRel) && next_retry.is_none_or(|t| now < t) {
                 std::thread::sleep(Duration::from_secs(1));
                 continue;
             }
-            let cfg = core.cfg();
-            let Ok(rows) = core.db.lock().unwrap().all_files() else {
+            let Ok(queue) = collect_index_queue(&core.db, &cfg, &retries, now) else {
+                core.trigger_content_index();
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
             };
-            let queue = classify_content_index_candidates(&rows, &cfg, &attempted);
-            for (id, path, work) in queue {
-                if core.stopping.load(Ordering::Relaxed)
-                    || core.paused.load(Ordering::Relaxed)
-                    || !core.cfg().store_ocr_text
-                {
+            retries.retain(|_, retry| *retry > now);
+            for (_, id, _) in queue {
+                if core.stopping.load(Ordering::Acquire) {
                     break;
                 }
-                attempted.insert(id);
-                if !path.is_file() {
-                    continue;
+                let latest_cfg = core.cfg_snapshot();
+                if core.paused.load(Ordering::Relaxed) || !latest_cfg.store_ocr_text {
+                    core.trigger_content_index();
+                    break;
                 }
-                let latest_cfg = core.cfg();
-                let still_pending = core
-                    .db
-                    .lock()
-                    .unwrap()
-                    .by_id(id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|r| classify_row_index_work(&r, &latest_cfg).is_some());
-                if !still_pending {
-                    continue;
-                }
-                match work {
-                    IndexWork::RecoverFull => match core.recover_file_analysis(&path) {
-                        Ok(true) => {
-                            core.log(format!("recovered content index for {}", crate::fsutil::name_of(&path)));
+                let latest = core.db.lock().unwrap().by_id(id);
+                let outcome = match latest {
+                    Ok(Some(row)) => {
+                        let row = IndexCandidate::from(row);
+                        let Some((_, work)) = classify_row_index_work(&row, &latest_cfg) else { continue };
+                        if !row.path.is_file() {
+                            retries.insert(id, Instant::now() + INDEX_RETRY);
+                            continue;
                         }
-                        Ok(false) => {
-                            core.log(format!("content recovery incomplete for {}", crate::fsutil::name_of(&path)));
+                        let result = match work {
+                            IndexWork::RecoverFull => core.recover_file_analysis(&row.path),
+                            IndexWork::ExtractContent => core.index_file_content(&row.path),
+                        };
+                        match &result {
+                            Ok(true) if work == IndexWork::RecoverFull => {
+                                core.log(format!("recovered content index for {}", crate::fsutil::name_of(&row.path)));
+                            }
+                            Ok(false) => core.log(format!("content index incomplete for {}", row.path.display())),
+                            Err(error) => core.log(format!("content index failed for {}: {error:#}", row.path.display())),
+                            Ok(true) => {}
                         }
-                        Err(e) => {
-                            core.log(format!("content recovery failed for {}: {e:#}", path.display()));
-                        }
-                    },
-                    IndexWork::ExtractContent => {
-                        if let Err(e) = core.index_file_content(&path) {
-                            core.log(format!("content index skipped for {}: {e:#}", path.display()));
-                        }
+                        result
                     }
-                }
-                if core.stopping.load(Ordering::Relaxed) {
-                    break;
+                    Ok(None) => continue,
+                    Err(error) => Err(error),
+                };
+                if !matches!(outcome, Ok(true)) {
+                    retries.insert(id, Instant::now() + INDEX_RETRY);
                 }
                 std::thread::sleep(Duration::from_millis(150));
             }
+            next_retry = retries.values().copied().min();
         }
     });
 }
@@ -194,61 +208,97 @@ pub fn run_watch_loop(core: Arc<Core>) -> Result<()> {
     let n = core.scan_baseline()?;
     core.log(format!("baseline: {n} new existing file(s) recorded (not renamed)"));
     spawn_content_indexer(core.clone());
-    crate::convert::cleanup_backups(core.cfg().backup_keep_days);
+    crate::convert::cleanup_backups(core.cfg_snapshot().backup_keep_days);
 
-    let (tx, rx) = mpsc::channel::<PathBuf>();
+    let (tx, rx) = mpsc::channel();
     let mut watcher = make_watcher(&core, tx.clone())?;
+    // Model startup and conversion can take minutes. Process ready paths in order on a
+    // separate worker so that notifications, settings and parent liveness are still serviced.
+    let (work_tx, work_rx) = mpsc::sync_channel::<PathBuf>(0);
+    let worker_core = core.clone();
+    let worker_tx = tx.clone();
+    std::thread::Builder::new().name("watch-path".into()).spawn(move || {
+        while let Ok(path) = work_rx.recv() {
+            if worker_core.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            worker_core.on_path_event(&path);
+            let _ = worker_tx.send(WatchMessage::WorkerReady);
+        }
+    })?;
+
     // path -> (last event, last size)
     let mut pending: HashMap<PathBuf, (Instant, u64)> = HashMap::new();
+    let parent = parent_pid();
     let mut last_reap = Instant::now();
+    let mut next_tick = Instant::now() + WATCH_TICK;
     loop {
-        match rx.recv_timeout(Duration::from_millis(300)) {
-            Ok(p) => {
-                let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                pending.insert(p, (Instant::now(), size));
-                continue;
+        let wait = next_tick.saturating_duration_since(Instant::now());
+        let worker_ready = if wait.is_zero() {
+            false
+        } else {
+            match rx.recv_timeout(wait) {
+                Ok(WatchMessage::Changed(path)) => {
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    pending.insert(path, (Instant::now(), size));
+                    false
+                }
+                Ok(WatchMessage::WorkerReady) => true,
+                Err(mpsc::RecvTimeoutError::Timeout) => false,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(anyhow!("watcher stopped")),
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(anyhow!("watcher stopped")),
-        }
-        if core.reload.swap(false, Ordering::SeqCst) {
-            drop(watcher);
-            watcher = make_watcher(&core, tx.clone())?;
-            let _ = core.scan_baseline();
-            core.trigger_content_index();
-        }
+        };
         let now = Instant::now();
+        if now >= next_tick {
+            next_tick = now + WATCH_TICK;
+            if core.stopping.load(Ordering::Acquire) {
+                core.stop();
+                return Ok(());
+            }
+            // Started by Namelia.app: exit together with it (even if it was force-quit).
+            if parent.is_some_and(|pid| !crate::platform::process_alive(pid)) {
+                core.log("parent app exited; stopping");
+                core.stop();
+                #[cfg(unix)]
+                let _ = std::fs::remove_file(config::socket_path());
+                std::process::exit(0);
+            }
+            if core.reload.swap(false, Ordering::SeqCst) {
+                drop(watcher);
+                watcher = make_watcher(&core, tx.clone())?;
+                let _ = core.scan_baseline();
+                core.trigger_content_index();
+            }
+            if last_reap.elapsed() >= Duration::from_secs(5) {
+                let config = core.cfg_snapshot();
+                core.model.reap_idle(&config);
+                core.titles.reap_idle(&config);
+                core.semantic.reap_idle(&config);
+                last_reap = Instant::now();
+            }
+        } else if !worker_ready {
+            continue;
+        }
         let ready: Vec<PathBuf> = pending
             .iter()
             .filter(|(_, (t, _))| now.duration_since(*t) >= QUIET)
             .map(|(p, _)| p.clone())
             .collect();
         for p in ready {
-            let (_, size) = pending.remove(&p).unwrap();
+            let (time, size) = pending.remove(&p).unwrap();
             let cur = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
             if cur != size {
                 pending.insert(p, (Instant::now(), cur)); // still being written
                 continue;
             }
-            core.on_path_event(&p);
-        }
-        // Started by Namelia.app: exit together with it (even if it was force-quit).
-        if let Some(ppid) = parent_pid() {
-            if !crate::platform::process_alive(ppid as u32) {
-                core.log("parent app exited; stopping");
-                core.stopping.store(true, Ordering::SeqCst);
-                core.model.shutdown();
-                core.titles.shutdown();
-                core.semantic.shutdown();
-                std::process::exit(0);
+            match work_tx.try_send(p) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(p)) => {
+                    pending.insert(p, (time, size));
+                    break;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return Ok(()),
             }
-        }
-        if last_reap.elapsed() > Duration::from_secs(5) {
-            let config = core.cfg();
-            core.model.reap_idle(&config);
-            core.titles.reap_idle(&config);
-            core.semantic.reap_idle(&config);
-            last_reap = Instant::now();
         }
     }
 }
@@ -259,19 +309,21 @@ pub fn handle(core: &Core, req: &Value) -> Value {
     let r = (|| -> Result<Value> {
         Ok(match req["cmd"].as_str().unwrap_or("") {
             "status" => {
-                let c = core.cfg();
+                let c = core.cfg_snapshot();
                 #[cfg(unix)]
                 let socket = Some(crate::config::socket_path());
                 #[cfg(not(unix))]
                 let socket: Option<PathBuf> = None;
                 json!({
                     "status": core.status(),
+                    "pid": std::process::id(),
                     "paused": core.paused.load(Ordering::SeqCst),
                     "mode": c.mode,
                     "model_loaded": core.model.is_loaded() || core.titles.is_loaded() || core.semantic.is_loaded(),
                     "search_model_loaded": core.search_model_loaded(),
                     "search_model_loading": core.search_model_loading(),
                     "show_search_folders": c.show_search_folders,
+                    "search_other_extensions": c.search_other_extensions,
                     "watching": c.watch_dirs,
                     "socket": socket,
                 })
@@ -287,7 +339,7 @@ pub fn handle(core: &Core, req: &Value) -> Value {
                 let p = PathBuf::from(req["path"].as_str().unwrap_or(""));
                 let apply = req["apply"].as_bool().unwrap_or(false);
                 let (prop, new) = core.name_file(&p, apply)?;
-                name_json(&core.cfg(), &prop, new)
+                name_json(&core.cfg_snapshot(), &prop, new)
             }
             "opened" => {
                 let shown: Vec<String> = req["shown"]
@@ -307,7 +359,6 @@ pub fn handle(core: &Core, req: &Value) -> Value {
             }
             "reload" => {
                 core.reload_cfg()?;
-                core.model.shutdown();
                 json!({})
             }
             "log" => json!({"log": *core.log.lock().unwrap()}),
@@ -341,65 +392,123 @@ mod transport {
     use anyhow::{anyhow, Result};
     pub use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 
-    pub fn listen() -> Result<Listener> {
+    pub fn listen() -> Result<(Listener, String)> {
         let sock = crate::config::socket_path();
         if Stream::connect(&sock).is_ok() {
             return Err(anyhow!("another namelia daemon is already running"));
         }
         let _ = std::fs::remove_file(&sock);
-        Ok(Listener::bind(&sock)?)
+        Ok((Listener::bind(&sock)?, String::new()))
     }
     pub fn connect() -> Option<(Stream, String)> {
         Some((Stream::connect(crate::config::socket_path()).ok()?, String::new()))
-    }
-    pub fn authorized(_req: &serde_json::Value) -> bool {
-        true // the socket lives in the user's private temp dir
     }
 }
 
 #[cfg(windows)]
 mod transport {
     use anyhow::{anyhow, Result};
+    use serde::{Deserialize, Serialize};
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Read, Write};
     pub use std::net::{TcpListener as Listener, TcpStream as Stream};
-    use std::sync::OnceLock;
     use std::time::Duration;
 
-    static TOKEN: OnceLock<String> = OnceLock::new();
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+
+    #[derive(Deserialize, Serialize)]
+    struct IpcInfo {
+        port: u16,
+        token: String,
+        pid: u32,
+    }
+
+    impl IpcInfo {
+        fn connect(&self) -> Option<Stream> {
+            Stream::connect_timeout(&([127, 0, 0, 1], self.port).into(), PROBE_TIMEOUT).ok()
+        }
+    }
 
     fn info_path() -> std::path::PathBuf {
         crate::config::support_dir().join("ipc.json")
     }
-    fn read_info() -> Option<(u16, String)> {
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(info_path()).ok()?).ok()?;
-        Some((v["port"].as_u64()? as u16, v["token"].as_str()?.to_string()))
+
+    fn read_info() -> Option<IpcInfo> {
+        let info: IpcInfo = serde_json::from_slice(&std::fs::read(info_path()).ok()?).ok()?;
+        (info.port != 0 && !info.token.is_empty() && crate::platform::process_alive(info.pid))
+            .then_some(info)
     }
-    pub fn listen() -> Result<Listener> {
-        if connect().is_some() {
+
+    pub fn listen() -> Result<(Listener, String)> {
+        if running() {
             return Err(anyhow!("another namelia engine is already running"));
         }
-        let l = Listener::bind("127.0.0.1:0")?;
-        let port = l.local_addr()?.port();
-        let seed = format!("{:?}{}{port}", std::time::SystemTime::now(), std::process::id());
+        let listener = Listener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let pid = std::process::id();
+        let seed = format!("{:?}{pid}{port}", std::time::SystemTime::now());
         let token = blake3::hash(seed.as_bytes()).to_hex()[..32].to_string();
-        std::fs::write(info_path(), serde_json::json!({"port": port, "token": token, "pid": std::process::id()}).to_string())?;
-        let _ = TOKEN.set(token);
-        Ok(l)
+        let path = info_path();
+        let mut info = tempfile::NamedTempFile::new_in(crate::config::support_dir())?;
+        serde_json::to_writer(&mut info, &IpcInfo { port, pid, token: token.clone() })?;
+        info.persist(path)?;
+        Ok((listener, token))
     }
+
     pub fn connect() -> Option<(Stream, String)> {
-        let (port, token) = read_info()?;
-        let s = Stream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(400)).ok()?;
-        Some((s, token))
+        let info = read_info()?;
+        let stream = info.connect()?;
+        Some((stream, info.token))
     }
-    pub fn authorized(req: &serde_json::Value) -> bool {
-        TOKEN.get().is_some_and(|t| req["token"].as_str() == Some(t.as_str()))
+
+    pub fn running() -> bool {
+        fn probe() -> Option<bool> {
+            let info = read_info()?;
+            let mut stream = info.connect()?;
+            stream.set_read_timeout(Some(PROBE_TIMEOUT)).ok()?;
+            stream.set_write_timeout(Some(PROBE_TIMEOUT)).ok()?;
+            writeln!(stream, "{}", json!({"cmd": "status", "token": info.token})).ok()?;
+            let mut line = String::new();
+            BufReader::new(&stream).take(64 * 1024).read_line(&mut line).ok()?;
+            let response: serde_json::Value = serde_json::from_str(&line).ok()?;
+            let status = &response["result"];
+            Some(response["ok"].as_bool() == Some(true)
+                && status["status"].is_string()
+                && status["watching"].is_array()
+                // Older engines have the same authenticated status response without a PID field.
+                && status.get("pid").is_none_or(|pid| pid.as_u64() == Some(u64::from(info.pid))))
+        }
+        probe().unwrap_or(false)
+    }
+}
+
+/// One watcher per support directory, including an engine that has bound IPC but has
+/// yet to accept its first request. Keep the file in place after releasing its OS lock.
+struct IpcListener {
+    listener: transport::Listener,
+    token: Arc<str>,
+    _lock: std::fs::File,
+}
+
+impl IpcListener {
+    fn bind() -> Result<Self> {
+        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(config::support_dir().join("engine.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(anyhow!("another namelia engine is already running")),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error).context("lock engine"),
+        }
+        let (listener, token) = transport::listen()?;
+        Ok(Self { listener, token: token.into(), _lock: lock })
     }
 }
 
 fn spawn_disconnect_watcher(
     mut reader: BufReader<transport::Stream>,
     cancel: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name("search-disconnect".into()).spawn(move || {
         let mut buf = [0u8; 16];
         loop {
             match reader.read(&mut buf) {
@@ -425,84 +534,106 @@ fn handle_search_stream(
     reader: BufReader<transport::Stream>,
 ) {
     let cancel = Arc::new(AtomicBool::new(false));
-    let watcher = spawn_disconnect_watcher(reader, cancel.clone());
-    let parsed = (|| -> Result<(&str, usize, crate::search::SearchScope)> {
-        let q = req["query"].as_str().unwrap_or("");
-        let n = req["limit"].as_u64().unwrap_or(10) as usize;
-        let scope = req.get("scope").map(|v| serde_json::from_value(v.clone())).transpose()?.unwrap_or_default();
-        Ok((q, n, scope))
-    })();
-    match parsed {
-        Ok((q, n, scope)) => {
-            let res = core.search_streaming(q, n, &scope, &cancel, |u| {
-                let msg = json!({
-                    "ok": true,
-                    "partial": true,
-                    "hits": u.hits,
-                    "stage": u.stage,
-                    "done": u.done,
-                    "total": u.total,
-                });
-                if !write_stream_line(&mut stream, &msg) {
-                    cancel.store(true, Ordering::SeqCst);
-                }
+    let watcher = match spawn_disconnect_watcher(reader, cancel.clone()) {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            let _ = write_stream_line(&mut stream, &json!({"ok": false, "error": format!("could not monitor client connection: {error}")}));
+            return;
+        }
+    };
+    let result = (|| -> Result<_> {
+        let mut on_update = |u: crate::search::SearchUpdate| {
+            let msg = json!({
+                "ok": true,
+                "partial": true,
+                "hits": u.hits,
+                "stage": u.stage,
+                "done": u.done,
+                "total": u.total,
             });
-            if !cancel.load(Ordering::Relaxed) {
-                match res {
-                    Ok(hits) => {
-                        let _ = write_stream_line(&mut stream, &json!({"ok": true, "partial": false, "hits": hits}));
-                    }
-                    Err(e) => {
-                        let _ = write_stream_line(&mut stream, &json!({"ok": false, "error": format!("{e:#}")}));
-                    }
-                }
+            if !write_stream_line(&mut stream, &msg) {
+                cancel.store(true, Ordering::SeqCst);
             }
+        };
+        if req["cmd"] == "search_more_images" {
+            let cursor = serde_json::from_value(req["cursor"].clone())?;
+            core.search_more_images(cursor, &cancel, &mut on_update)
+        } else {
+            let q = req["query"].as_str().unwrap_or("");
+            let n = req["limit"].as_u64().unwrap_or(10) as usize;
+            let scope = req.get("scope").map(|v| serde_json::from_value(v.clone())).transpose()?.unwrap_or_default();
+            let continue_images = req["continue_images"].as_bool().unwrap_or(false);
+            core.search_streaming(q, n, &scope, continue_images, &cancel, &mut on_update)
         }
-        Err(e) => {
-            let _ = write_stream_line(&mut stream, &json!({"ok": false, "error": format!("{e:#}")}));
-        }
+    })();
+    if !cancel.load(Ordering::Relaxed) {
+        let msg = match result {
+            Ok((hits, cursor)) => json!({ "ok": true, "partial": false, "hits": hits, "visual_cursor": cursor }),
+            Err(error) => json!({ "ok": false, "error": format!("{error:#}") }),
+        };
+        let _ = write_stream_line(&mut stream, &msg);
     }
     let _ = stream.shutdown(std::net::Shutdown::Both);
     let _ = watcher.join();
 }
 
-pub fn run_ipc(core: Arc<Core>) -> Result<()> {
-    let listener = transport::listen()?;
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+fn run_ipc(core: Arc<Core>, ipc: IpcListener) {
+    for stream in ipc.listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
         let core = core.clone();
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let token = ipc.token.clone();
+        let _ = std::thread::Builder::new().spawn(move || {
             let mut line = String::new();
-            if reader.read_line(&mut line).is_ok() {
-                let req: Value = serde_json::from_str(&line).unwrap_or(json!({}));
-                if !transport::authorized(&req) {
-                    let mut s = stream;
-                    let _ = writeln!(s, "{}", json!({"ok": false, "error": "unauthorized"}));
-                    return;
-                }
-                if req["cmd"].as_str() == Some("search_stream") {
-                    handle_search_stream(&core, &req, stream, reader);
+            if BufReader::new(&stream).read_line(&mut line).is_err() || line.is_empty() {
+                return;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap_or(json!({}));
+            if !token.is_empty() && req["token"].as_str() != Some(token.as_ref()) {
+                let _ = write_stream_line(&mut stream, &json!({"ok": false, "error": "unauthorized"}));
+                return;
+            }
+            #[cfg(unix)]
+            if req["cmd"].as_str() == Some("shutdown") {
+                if parent_pid().is_some() && req["pid"].as_u64() == Some(u64::from(std::process::id())) {
+                    let _ = write_stream_line(&mut stream, &json!({"ok": true, "result": {}}));
+                    core.stopping.store(true, Ordering::Release);
                 } else {
-                    let resp = handle(&core, &req);
-                    let mut s = stream;
-                    let _ = writeln!(s, "{resp}");
+                    let _ = write_stream_line(&mut stream, &json!({"ok": false, "error": "not the app-owned engine"}));
                 }
+                return;
+            }
+            if matches!(req["cmd"].as_str(), Some("search_stream" | "search_more_images")) {
+                match stream.try_clone() {
+                    Ok(reader) => handle_search_stream(&core, &req, stream, BufReader::new(reader)),
+                    Err(error) => {
+                        let _ = write_stream_line(&mut stream, &json!({"ok": false, "error": format!("could not read client connection: {error}")}));
+                    }
+                }
+            } else {
+                let resp = handle(&core, &req);
+                let _ = write_stream_line(&mut stream, &resp);
             }
         });
     }
-    Ok(())
 }
 
 /// Is a resident engine reachable?
 pub fn running() -> bool {
-    transport::connect().is_some()
+    #[cfg(unix)]
+    { transport::connect().is_some() }
+    #[cfg(windows)]
+    { transport::running() }
 }
 
 /// Send a request to a running daemon (None if no daemon is running).
 pub fn client(req: &Value) -> Option<Result<Value>> {
+    client_with_timeout(req, Duration::from_secs(900))
+}
+
+pub fn client_with_timeout(req: &Value, timeout: Duration) -> Option<Result<Value>> {
     let (mut s, token) = transport::connect()?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(900)));
+    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_write_timeout(Some(timeout));
     let mut req = req.clone();
     if !token.is_empty() {
         req["token"] = json!(token);
@@ -525,47 +656,46 @@ pub fn client(req: &Value) -> Option<Result<Value>> {
     }
 }
 
+fn spawn_ipc(core: Arc<Core>) -> Result<()> {
+    let listener = IpcListener::bind()?;
+    std::thread::Builder::new().name("ipc".into()).spawn(move || run_ipc(core, listener))?;
+    Ok(())
+}
+
+/// Run a resident engine on the current thread after successfully binding IPC.
+pub fn run_resident(core: Arc<Core>) -> Result<()> {
+    spawn_ipc(core.clone())?;
+    let result = run_watch_loop(core.clone());
+    core.stop();
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(config::socket_path());
+    result
+}
+
 /// Start the background threads (watcher + IPC) for the resident app.
-pub fn spawn_background(core: Arc<Core>) {
-    let c1 = core.clone();
-    std::thread::Builder::new()
-        .name("watch".into())
-        .spawn(move || {
-            if let Err(e) = run_watch_loop(c1.clone()) {
-                c1.log(format!("watch loop stopped: {e:#}"));
-            }
-        })
-        .unwrap();
-    let c2 = core;
-    std::thread::Builder::new()
-        .name("ipc".into())
-        .spawn(move || {
-            if let Err(e) = run_ipc(c2.clone()) {
-                c2.log(format!("ipc stopped: {e:#}"));
-            }
-        })
-        .unwrap();
+pub fn spawn_background(core: Arc<Core>) -> Result<()> {
+    spawn_ipc(core.clone())?;
+    std::thread::Builder::new().name("watch".into()).spawn(move || {
+        if let Err(e) = run_watch_loop(core.clone()) {
+            core.log(format!("watch loop stopped: {e:#}"));
+        }
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn row(id: i64, path: PathBuf, kind: Option<&str>, auto_name: Option<&str>, ocr_text: Option<&str>, naming_ctx: Option<crate::namer::NamingCtx>, analyzed_at: Option<i64>) -> FileRow {
-        FileRow {
+    fn row(id: i64, path: PathBuf, kind: Option<&str>, auto_name: Option<&str>, ocr_text: Option<&str>, naming_ctx: Option<crate::namer::NamingCtx>, analyzed_at: Option<i64>) -> IndexCandidate {
+        IndexCandidate {
             id,
-            original_name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             path,
-            dev: 0,
-            inode: 0,
-            btime: 0,
-            hash: None,
             kind: kind.map(str::to_string),
-            auto_name: auto_name.map(str::to_string),
+            auto_named: auto_name.is_some(),
             ocr_text: ocr_text.map(str::to_string),
             naming_ctx: naming_ctx.map(|c| serde_json::to_string(&c).unwrap()),
             analyzed_at,
-            capture_date: None,
         }
     }
 
@@ -603,13 +733,12 @@ mod tests {
         let outside_watch = row(70, other.join("outside.png"), None, None, None, None, None);
         let attempted_skip = row(80, watch.join("IMG_0002.png"), None, None, None, None, None);
 
-        let attempted: HashSet<i64> = [80].into_iter().collect();
-        let queue = classify_content_index_candidates(
-            &[failed_mov, generic_old, generic_new, named_doc, backfilled_auto, done_ok, protected_json, outside_watch, attempted_skip],
-            &cfg,
-            &attempted,
-        );
-        let ids: Vec<(i64, IndexWork)> = queue.into_iter().map(|(id, _, w)| (id, w)).collect();
+        let now = Instant::now();
+        let retries = HashMap::from([(80, now + INDEX_RETRY)]);
+        let rows = [failed_mov, generic_old, generic_new, named_doc, backfilled_auto, done_ok, protected_json, outside_watch, attempted_skip];
+        let mut queue: Vec<_> = rows.iter().filter_map(|row| pending_index_item(row, &cfg, &retries, now)).collect();
+        queue.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        let ids: Vec<(i64, IndexWork)> = queue.into_iter().map(|(_, id, work)| (id, work)).collect();
         assert_eq!(
             ids,
             vec![
@@ -620,6 +749,21 @@ mod tests {
                 (30, IndexWork::ExtractContent),
             ]
         );
+        let retried = row(80, watch.join("IMG_0002.png"), None, None, None, None, None);
+        assert!(pending_index_item(&retried, &cfg, &retries, now + INDEX_RETRY).is_some());
+    }
+
+    #[test]
+    fn index_queue_pages_past_newer_protected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("index.sqlite")).unwrap();
+        let older = db.insert_seen(&dir.path().join("IMG_1001.png"), 1, 1, 1).unwrap();
+        for i in 2..=205 {
+            db.insert_seen(&dir.path().join(format!("protected-{i}.json")), 1, i, 1).unwrap();
+        }
+        let cfg = Config { watch_dirs: vec![dir.path().to_path_buf()], ..Config::default() };
+        let queue = collect_index_queue(&Mutex::new(db), &cfg, &HashMap::new(), Instant::now()).unwrap();
+        assert_eq!(queue, vec![(1, older, IndexWork::ExtractContent)]);
     }
 
     #[cfg(unix)]
@@ -628,7 +772,7 @@ mod tests {
         use std::os::unix::net::UnixStream;
         let (server, client) = UnixStream::pair().unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
-        let h = spawn_disconnect_watcher(BufReader::new(server), cancel.clone());
+        let h = spawn_disconnect_watcher(BufReader::new(server), cancel.clone()).unwrap();
         drop(client);
         h.join().unwrap();
         assert!(cancel.load(Ordering::SeqCst));
@@ -636,7 +780,7 @@ mod tests {
         let (server2, _client2) = UnixStream::pair().unwrap();
         let writer = server2.try_clone().unwrap();
         let cancel2 = Arc::new(AtomicBool::new(false));
-        let h2 = spawn_disconnect_watcher(BufReader::new(server2), cancel2.clone());
+        let h2 = spawn_disconnect_watcher(BufReader::new(server2), cancel2.clone()).unwrap();
         let _ = writer.shutdown(std::net::Shutdown::Both);
         h2.join().unwrap();
         assert!(cancel2.load(Ordering::SeqCst));

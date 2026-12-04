@@ -1,53 +1,22 @@
 import SwiftUI
 import AppKit
 
-private struct AvailableUpdate: Decodable {
+struct AvailableUpdate: Decodable {
     let tag: String
     let releaseUrl: URL
     let canInstall: Bool
 }
 
-struct UpdateView: View {
-    @State private var available: AvailableUpdate?
-    @State private var busy = false
-    @State private var message: String?
-    @State private var failed = false
+@MainActor
+final class UpdateStore: ObservableObject {
+    @Published private(set) var available: AvailableUpdate?
+    @Published private(set) var busy = false
+    @Published private(set) var installing = false
+    @Published private(set) var message: String?
+    @Published private(set) var failed = false
 
-    private var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
-    }
-
-    var body: some View {
-        Form {
-            Section("Nameliaのバージョン") {
-                LabeledContent("現在のバージョン", value: version)
-                HStack {
-                    Button("アップデートを確認") { Task { await check() } }
-                        .disabled(busy)
-                    if busy { ProgressView().controlSize(.small) }
-                }
-                if let message {
-                    Text(message)
-                        .foregroundStyle(failed ? Color.red : Color.secondary)
-                        .textSelection(.enabled)
-                }
-            }
-            if let available {
-                Section("利用できるアップデート") {
-                    LabeledContent("新しいバージョン", value: available.tag)
-                    if available.canInstall {
-                        Button("アップデートして再起動") { Task { await install(available) } }
-                            .disabled(busy)
-                    }
-                    Link("更新内容とダウンロードを開く", destination: available.releaseUrl)
-                }
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    @MainActor
-    private func check() async {
+    func check() async {
+        guard !busy else { return }
         busy = true
         available = nil
         failed = false
@@ -62,9 +31,10 @@ struct UpdateView: View {
         }
     }
 
-    @MainActor
-    private func install(_ update: AvailableUpdate) async {
+    func install(_ update: AvailableUpdate) async {
+        guard !busy else { return }
         busy = true
+        installing = true
         failed = false
         message = String(localized: "アップデートをダウンロードして検証しています…")
         do {
@@ -77,6 +47,45 @@ struct UpdateView: View {
             message = error.localizedDescription
             failed = true
             busy = false
+            installing = false
         }
+    }
+}
+
+
+struct UpdateView: View {
+    @ObservedObject var store: UpdateStore
+
+    private var version: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+    }
+
+    var body: some View {
+        Form {
+            Section("Nameliaのバージョン") {
+                LabeledContent("現在のバージョン", value: version)
+                HStack {
+                    Button("アップデートを確認") { Task { await store.check() } }
+                        .disabled(store.busy)
+                    if store.busy { ProgressView().controlSize(.small) }
+                }
+                if let message = store.message, !store.installing {
+                    Text(message)
+                        .foregroundStyle(store.failed ? Color.red : Color.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+            if let available = store.available {
+                Section("利用できるアップデート") {
+                    LabeledContent("新しいバージョン", value: available.tag)
+                    if available.canInstall {
+                        Button("アップデートして再起動") { Task { await store.install(available) } }
+                            .disabled(store.busy)
+                    }
+                    Link("更新内容とダウンロードを開く", destination: available.releaseUrl)
+                }
+            }
+        }
+        .formStyle(.grouped)
     }
 }

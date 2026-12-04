@@ -1,9 +1,11 @@
 //! Filename utilities: sanitising, collision-free targets, atomic no-overwrite renames,
 //! machine-generated-name detection and notifications.
-use anyhow::{bail, Result};
+use anyhow::Result;
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 use unicode_normalization::UnicodeNormalization;
 
 pub fn nfc(s: &str) -> String {
@@ -102,15 +104,12 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 /// `dir/stem.ext`, or `dir/stem_2.ext`, `_3`… when taken by another file (case-insensitive FS aware).
 pub fn unique_path(dir: &Path, stem: &str, ext: Option<&str>, current: Option<&Path>) -> PathBuf {
     let mk = |n: usize| {
-        let s = if n <= 1 { stem.to_string() } else { format!("{stem}_{n}") };
-        match ext {
-            Some(e) if !e.is_empty() => dir.join(format!("{s}.{e}")),
-            _ => dir.join(s),
-        }
+        let suffix = if n <= 1 { String::new() } else { format!("_{n}") };
+        dir.join(target_component(stem, &suffix, ext, cfg!(windows)))
     };
     for n in 1..10_000 {
         let p = mk(n);
-        if !p.exists() {
+        if std::fs::symlink_metadata(&p).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
             return p;
         }
         if let Some(c) = current {
@@ -120,6 +119,45 @@ pub fn unique_path(dir: &Path, stem: &str, ext: Option<&str>, current: Option<&P
         }
     }
     mk(10_000 + std::process::id() as usize)
+}
+
+fn target_component(stem: &str, suffix: &str, ext: Option<&str>, windows: bool) -> String {
+    const LIMIT: usize = 255;
+    let ext = ext.filter(|ext| !ext.is_empty()).map(|ext| format!(".{ext}")).unwrap_or_default();
+    let stem = if windows && reserved_windows_name(stem) { format!("_{stem}") } else { stem.to_owned() };
+    let budget = LIMIT.saturating_sub(suffix.encode_utf16().count() + ext.encode_utf16().count());
+    let mut remaining = budget;
+    let stem: String = stem.chars().take_while(|c| match remaining.checked_sub(c.len_utf16()) {
+        Some(left) => { remaining = left; true }
+        None => false,
+    }).collect();
+    format!("{}{suffix}{ext}", stem.trim_end_matches([' ', '.']))
+}
+
+fn reserved_windows_name(stem: &str) -> bool {
+    let token = stem.split('.').next().unwrap_or_default().trim_end_matches(' ').to_ascii_uppercase();
+    matches!(token.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || token.strip_prefix("COM").or_else(|| token.strip_prefix("LPT"))
+            .is_some_and(|number| matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+}
+
+/// Old and new are distinct spellings of the same renamed directory entry, not hard links.
+pub(crate) fn spelling_changed(old: &Path, new: &Path) -> bool {
+    let (Some(old_name), Some(new_name), Some(parent)) = (old.file_name(), new.file_name(), new.parent()) else { return false };
+    if old_name == new_name || !old.parent().is_some_and(|dir| dir == parent || same_file(dir, parent)) {
+        return false;
+    }
+    let key = |name: &std::ffi::OsStr| nfc(&name.to_string_lossy()).to_lowercase();
+    let new_key = key(new_name);
+    if key(old_name) != new_key { return false; }
+    let Ok(entries) = std::fs::read_dir(parent) else { return false; };
+    let mut found_new = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == old_name { return false; }
+        found_new |= key(&name) == new_key;
+    }
+    found_new
 }
 
 /// Rename without ever overwriting an existing file.
@@ -134,7 +172,7 @@ pub fn rename_excl(from: &Path, to: &Path) -> Result<()> {
             std::fs::rename(from, to)?;
             Ok(())
         }
-        Err(e) => bail!("rename {} -> {}: {e}", from.display(), to.display()),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("rename {} -> {}", from.display(), to.display()))),
     }
 }
 
@@ -206,6 +244,43 @@ pub fn is_generic_name(stem: &str) -> bool {
     res.iter().any(|re| re.is_match(&s))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageExportName {
+    DateOnly,
+    Timestamp(NaiveDateTime),
+}
+
+impl ImageExportName {
+    /// Date-only and uncorroborated names can still be offered in the manual bulk preview.
+    pub(crate) fn matches_modified_time(self, modified: SystemTime) -> bool {
+        let Self::Timestamp(timestamp) = self else { return false; };
+        let modified = DateTime::<Local>::from(modified).naive_local();
+        modified.signed_duration_since(timestamp).abs() <= TimeDelta::minutes(2)
+    }
+}
+
+/// Recognize image export names by their structure. A service may add a duplicate suffix,
+/// but text beyond the date or time could be a title.
+pub(crate) fn image_export_name(stem: &str) -> Option<ImageExportName> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\A[\p{L}][\p{L}\p{N}]*(?:[.-][\p{L}\p{N}]+)*[ _](?:image|画像)[ _]",
+            r"(?<date>[0-9]{4}(?:-[0-9]{2}-[0-9]{2}|年[0-9]{1,2}月[0-9]{1,2}日))",
+            r"(?:[ _](?:at )?(?<time>[0-9]{1,2}(?:_[0-9]{2}_[0-9]{2}|\.[0-9]{2}\.[0-9]{2}|-[0-9]{2}-[0-9]{2})))?",
+            r"(?: ?\([0-9]+\))?(?: のコピー| copy)?\z",
+        )).unwrap()
+    });
+    let stem = nfc(stem.trim());
+    let parts = re.captures(&stem)?;
+    let date = ["%Y-%m-%d", "%Y年%m月%d日"].iter()
+        .find_map(|format| NaiveDate::parse_from_str(&parts["date"], format).ok())?;
+    let Some(time) = parts.name("time") else { return Some(ImageExportName::DateOnly); };
+    let time = ["%H_%M_%S", "%H.%M.%S", "%H-%M-%S"].iter()
+        .find_map(|format| NaiveTime::parse_from_str(time.as_str(), format).ok())?;
+    Some(ImageExportName::Timestamp(date.and_time(time)))
+}
+
 pub fn notify(title: &str, body: &str) {
     crate::platform::notify(title, body);
 }
@@ -213,6 +288,37 @@ pub fn notify(title: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collision_names_preserve_suffix_and_extension_within_component_limit() {
+        let filename = target_component(&"📷".repeat(150), "_2", Some("png"), false);
+        assert!(filename.encode_utf16().count() <= 255);
+        assert!(filename.ends_with("_2.png"));
+        assert_eq!(target_component("CON.old", "", Some("png"), true), "_CON.old.png");
+        assert_eq!(target_component("COM10", "", Some("png"), true), "COM10.png");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_still_uses_up_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("taken.png")).unwrap();
+        assert_eq!(unique_path(dir.path(), "taken", Some("png"), None), dir.path().join("taken_2.png"));
+    }
+
+    #[test]
+    fn spelling_change_distinguishes_matching_hard_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("Audit.png");
+        let new = dir.path().join("AUDIT.png");
+        std::fs::write(&old, b"file").unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        assert!(spelling_changed(&old, &new));
+        if !old.exists() {
+            std::fs::hard_link(&new, &old).unwrap();
+            assert!(!spelling_changed(&old, &new));
+        }
+    }
     #[test]
     fn generic() {
         for s in [
@@ -269,6 +375,9 @@ mod tests {
             "README",
             "Project_Phoenix_2026",
             "QuarterlySalesReport2026",
+            "ChatGPT 画像",
+            "ChatGPT 画像 2026年12月4日 イラスト",
+            "ChatGPT 画像 2026年12月4日 00_39_10 修正版",
             "Screenshot of onboarding",
             "Screen Recording product demo",
             "snapshotting-notes",
@@ -283,6 +392,41 @@ mod tests {
             assert!(!is_generic_name(s), "{s}");
         }
     }
+    #[test]
+    fn image_export_names_require_a_valid_date_and_no_title() {
+        for name in [
+            "ChatGPT 画像 2026年12月4日 00_39_10",
+            "ChatGPT 画像 2026年12月4日 00_39_23",
+            "AnotherApp Image 2026-12-04 0_39_10 (2)",
+            "別サービス 画像 2026年1月9日 8_09_10 のコピー",
+            "example.ai Image 2026-12-04 at 00.39.10",
+            "ImageTool_Image_2026-12-04_00-39-10",
+        ] {
+            assert!(matches!(image_export_name(name), Some(ImageExportName::Timestamp(_))), "{name}");
+        }
+        for name in [
+            "AnotherApp Image 2026-12-04",
+            "別サービス 画像 2026年1月9日 (2)",
+        ] {
+            assert_eq!(image_export_name(name), Some(ImageExportName::DateOnly), "{name}");
+        }
+        for name in [
+            "2026-12-04_白い少女",
+            "旅行の写真 2026-12-04",
+            "家族写真 2026年12月4日 00_39_10",
+            "Vacation photo 2026-12-04 00_39_10",
+            "Family Trip Image 2026-12-04 00_39_10",
+            "ChatGPT 画像 2026年12月4日 00_39_10 修正版",
+            "AnotherApp Image 2026-12-04 00_39_10 final",
+            "AnotherApp Image 2026-02-29 00_39_10",
+            "AnotherApp 画像 2026年13月4日",
+            "AnotherApp Image 2026-12-04 24_00_00",
+            "AnotherApp Image 2026-12-04 00_39-10",
+        ] {
+            assert_eq!(image_export_name(name), None, "{name}");
+        }
+    }
+
     #[test]
     fn sanitize_names() {
         assert_eq!(sanitize("  請求書: Amazon / 11月  ", 60), "請求書_Amazon_11月");

@@ -5,28 +5,75 @@ import ServiceManagement
 
 @MainActor
 final class SettingsStore: ObservableObject {
-    @Published var settings: NameliaSettings?
+    @Published var settings: NameliaSettings? {
+        didSet {
+            if loaded, settings != oldValue, let settings {
+                scheduleSave(settings)
+            }
+        }
+    }
     @Published var error: String?
     @Published var saved = false
-    private var bag = Set<AnyCancellable>()
-
-    init() {
-        $settings
-            .dropFirst(2) // initial nil + loaded value
-            .debounce(for: .milliseconds(500), scheduler: RunLoop.main)
-            .sink { [weak self] s in
-                guard let self, let s else { return }
-                Task { await self.save(s) }
-            }
-            .store(in: &bag)
-    }
+    private var loaded = false
+    private var loading = false
+    private var pending: NameliaSettings?
+    private var debounce: Task<Void, Never>?
+    private var writer: Task<Void, Never>?
+    private var hideSaved: Task<Void, Never>?
 
     func load() async {
+        guard !loaded, !loading else { return }
+        loading = true
+        defer { loading = false }
+        error = nil
         do {
             settings = try await Engine.shared.json(NameliaSettings.self, ["config", "json"])
+            loaded = true
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    private func scheduleSave(_ settings: NameliaSettings) {
+        pending = settings
+        debounce?.cancel()
+        debounce = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(500)) }
+            catch { return }
+            self?.flush()
+        }
+    }
+
+    func flush() {
+        debounce?.cancel()
+        debounce = nil
+        guard writer == nil, pending != nil else { return }
+        writer = Task { [weak self] in
+            guard let self else { return }
+            while let snapshot = pending {
+                pending = nil
+                await save(snapshot)
+            }
+            writer = nil
+        }
+    }
+
+    func finishSaving() async {
+        flush()
+        await writer?.value
+    }
+
+    func completeSearchSetup(mode: String) async throws {
+        guard var snapshot = settings else {
+            throw EngineError(error ?? String(localized: "設定を読み込めませんでした。"))
+        }
+        snapshot.mode = mode
+        snapshot.searchModelChoicePending = false
+        settings = snapshot
+        // Keep the request pending even when retrying the same selection after a failed save.
+        pending = snapshot
+        await finishSaving()
+        if let error { throw EngineError(error) }
     }
 
     private func save(_ s: NameliaSettings) async {
@@ -36,11 +83,17 @@ final class SettingsStore: ObservableObject {
             try await Engine.shared.run(["config", "apply-json"], input: try e.encode(s))
             error = nil
             AppState.shared.showSearchFolders = s.showSearchFolders ?? true
+            AppState.shared.searchOtherExtensions = s.searchOtherExtensions ?? false
             AppState.shared.refresh()
             saved = true
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            saved = false
+            hideSaved?.cancel()
+            hideSaved = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(1_500)) }
+                catch { return }
+                self?.saved = false
+            }
         } catch {
+            saved = false
             self.error = error.localizedDescription
         }
     }
@@ -75,7 +128,8 @@ private enum SettingsSection: String, CaseIterable, Identifiable {
 }
 
 struct SettingsView: View {
-    @StateObject private var store = SettingsStore()
+    @ObservedObject var store: SettingsStore
+    @ObservedObject var update: UpdateStore
     @State private var selection: SettingsSection? = .general
 
     var body: some View {
@@ -94,14 +148,26 @@ struct SettingsView: View {
                 if let binding = Binding($store.settings) {
                     detail(selection ?? .general, binding)
                 } else if let error = store.error {
-                    Text("設定を読み込めません: \(error)").padding()
+                    VStack(spacing: 12) {
+                        Text("設定を読み込めません: \(error)")
+                        Button("再試行") { Task { await store.load() } }
+                    }
+                    .padding()
                 } else {
                     ProgressView()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if store.settings != nil && (store.error != nil || store.saved) {
+                if update.installing, let message = update.message {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text(message)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity)
+                    .background(.bar)
+                } else if store.settings != nil && (store.error != nil || store.saved) {
                     HStack {
                         Spacer()
                         if let error = store.error {
@@ -130,7 +196,7 @@ struct SettingsView: View {
         case .models: ModelTab(s: settings)
         case .conversion: ConvertTab(s: settings)
         case .search: SearchTab(s: settings)
-        case .updates: UpdateView()
+        case .updates: UpdateView(store: update)
         }
     }
 }
@@ -416,10 +482,13 @@ private struct SearchTab: View {
                 Toggle("意味検索を使う（検索用データをこのMacに保存）", isOn: Binding(
                     get: { s.searchSemantic ?? true }, set: { s.searchSemantic = $0 }
                 ))
+                Toggle("常に .log などの拡張子を検索に含める", isOn: Binding(
+                    get: { s.searchOtherExtensions ?? false }, set: { s.searchOtherExtensions = $0 }
+                ))
                 Toggle("検索時に画像も見て判断する（文字のない写真に有効）", isOn: $s.searchUseImages)
                 Toggle("OCRの文字列を保存して検索を速くする", isOn: $s.storeOcrText)
-                Stepper("従来の検索でAIが比較する候補数: \(s.searchRerankTop)", value: $s.searchRerankTop, in: 10...200, step: 10)
-                    .disabled(s.searchSemantic ?? true)
+                Stepper("AIが比較する候補数: \(s.searchRerankTop)", value: $s.searchRerankTop, in: 10...200, step: 10)
+                    .disabled((s.searchSemantic ?? true) && !s.searchUseImages)
             }
             Section {
                 Toggle("名前の修正や検索結果の選択を学習データとして記録する", isOn: $s.collectFeedback)

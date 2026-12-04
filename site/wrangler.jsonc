@@ -1,9 +1,0 @@
-// Namelia download site on Cloudflare (Workers static assets).
-// `npx wrangler deploy` uploads ./public and attaches namelia.arils.jp (DNS record + certificate
-// are created automatically because arils.jp is a zone in the same Cloudflare account).
-{
-  "name": "namelia-site",
-  "compatibility_date": "2026-11-30",
-  "assets": { "directory": "./public" },
-  "routes": [{ "pattern": "namelia.arils.jp", "custom_domain": true }]
-}

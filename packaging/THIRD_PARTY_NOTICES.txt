@@ -40,6 +40,32 @@ model and multimodal projector are obtained separately on first use.
 Upstream: https://huggingface.co/LiquidAI/LFM2.5-VL-450M-GGUF
 License: LFM Open License v1.0, see LFM-OPEN-LICENSE.txt alongside the adapter.
 
+== Japanese visual-search LoRA ==
+namelia-d1-ja-visual-lora.gguf contains adapter weights trained by the Namelia
+project against LiquidAI d1-omni-600M (encoder attention, convolution and MLP
+projections, rank 16) so that search can judge Japanese questions about photos.
+It was fine-tuned and converted to GGUF for this distribution. Its base model
+and multimodal projector are obtained separately on first use.
+Upstream: https://huggingface.co/LiquidAI/d1-omni-600M-GGUF
+License: LFM Open License v1.0, see LFM-OPEN-LICENSE.txt alongside the adapter.
+Training data:
+- MS COCO 2017 captions and instance annotations (CC BY 4.0), COCO Consortium.
+  Only images whose COCO license is CC BY 2.0, "No known copyright
+  restrictions" or "United States Government Work" were used.
+  https://cocodataset.org
+- STAIR Captions v1.2 (CC BY 4.0), STAIR Lab, Chiba Institute of Technology.
+  https://github.com/STAIR-Lab-CIT/STAIR-captions
+- Open Images V7 human-verified image-level labels (CC BY 4.0), Google LLC.
+  Only images licensed CC BY 2.0 were used. https://storage.googleapis.com/openimages/web/index.html
+- Localized Narratives image descriptions for Open Images (CC BY 4.0),
+  Google LLC. https://google.github.io/localized-narratives/
+- Japanese search phrases and class-name translations written by
+  Qwen3-4B-Instruct-2507 (Apache License 2.0), Alibaba Cloud.
+The photographs are credited, with source and license, in
+packaging/models/namelia-d1-ja-visual-lora-sources.csv.gz, and the narratives
+used are listed in packaging/models/namelia-d1-ja-visual-lora-narratives.csv.gz,
+in the Namelia source repository (https://github.com/Methurcoder/Namelia).
+
 == RapidOCRLite and PaddleOCR PP-OCRv6 (macOS package) ==
 RapidOCRLite CPU runtime and the PaddleOCR PP-OCRv6 detector and recognizer
 are distributed under the Apache License, Version 2.0. See

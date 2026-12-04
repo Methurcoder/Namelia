@@ -17,6 +17,19 @@ use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::{DataReader, IRandomAccessStream};
 use windows::Storage::{FileAccessMode, StorageFile};
 
+pub(crate) fn physical_memory() -> (Option<u64>, Option<u64>) {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut stats = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut stats) }.is_ok() {
+        (Some(stats.ullTotalPhys), Some(stats.ullAvailPhys))
+    } else {
+        (None, None)
+    }
+}
+
 /// WinRT wants a plain absolute path (no `\\?\` prefix).
 fn winrt_path(p: &Path) -> Result<HSTRING> {
     let abs = std::path::absolute(p)?;
@@ -32,7 +45,8 @@ fn open_stream(p: &Path) -> Result<IRandomAccessStream> {
 
 fn decode_bitmap(stream: &IRandomAccessStream, max_side: u32) -> Result<SoftwareBitmap> {
     let decoder = BitmapDecoder::CreateAsync(stream)?.join()?;
-    let (w, h) = (decoder.OrientedPixelWidth()?, decoder.OrientedPixelHeight()?);
+    // WinRT scales in the source image's coordinate space before applying EXIF orientation.
+    let (w, h) = (decoder.PixelWidth()?, decoder.PixelHeight()?);
     let t = BitmapTransform::new()?;
     if w.max(h) > max_side {
         let s = max_side as f64 / w.max(h) as f64;
@@ -249,17 +263,53 @@ fn wide(p: &Path) -> Vec<u16> {
 
 /// (volume serial, file index, creation time)
 pub fn file_identity(p: &Path) -> std::io::Result<(u64, u64, i64)> {
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
-    let f = std::fs::OpenOptions::new().read(true).open(p)?;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_READ_ATTRIBUTES,
+    };
+    let f = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(p)?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     let idx = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
     let ct = ((info.ftCreationTime.dwHighDateTime as u64) << 32) | info.ftCreationTime.dwLowDateTime as u64;
-    let unix = (ct / 10_000_000) as i64 - 11_644_473_600;
-    Ok((info.dwVolumeSerialNumber as u64, idx, unix))
+    Ok((info.dwVolumeSerialNumber as u64, idx, creation_time_unix(ct)))
+}
+
+fn creation_time_unix(ticks: u64) -> i64 {
+    if ticks == 0 {
+        return 0; // This filesystem does not provide creation time.
+    }
+    (ticks / 10_000_000) as i64 - 11_644_473_600
+}
+
+#[cfg(test)]
+mod file_identity_tests {
+    use super::*;
+
+    #[test]
+    fn creation_time_distinguishes_missing_and_pre_unix_values() {
+        assert_eq!(creation_time_unix(0), 0);
+        assert_eq!(creation_time_unix(116_444_735_990_000_000), -1);
+        assert_eq!(creation_time_unix(116_444_736_010_000_000), 1);
+    }
+
+    #[test]
+    fn file_identity_supports_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("example.txt");
+        std::fs::write(&file, b"test").unwrap();
+        let (directory_volume, directory_index, _) = file_identity(dir.path()).unwrap();
+        let (file_volume, file_index, _) = file_identity(&file).unwrap();
+        assert_eq!(directory_volume, file_volume);
+        assert_ne!(directory_index, file_index);
+    }
 }
 
 /// MoveFileExW without REPLACE_EXISTING: fails instead of overwriting.
@@ -269,6 +319,8 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(|e| {
         if e.code().0 as u32 == 0x800700B7 || e.code().0 as u32 == 0x80070050 {
             std::io::Error::new(std::io::ErrorKind::AlreadyExists, e.to_string())
+        } else if e.code().0 as u32 == 0x80070005 {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
         } else {
             std::io::Error::other(e.to_string())
         }
@@ -389,6 +441,8 @@ pub fn register_shell(gui_exe: &Path) -> Result<()> {
             let (k, _) = hk.create_subkey(format!(r"Software\Classes\SystemFileAssociations\{class}\shell\{verb}"))?;
             k.set_value("", &label)?;
             k.set_value("Icon", &icon)?;
+            // Allow Explorer's legacy multi-selection limit. The GUI accepts both forwarded
+            // invocations and several paths in one action.
             k.set_value("MultiSelectModel", &"Player")?;
             let (c, _) = k.create_subkey("command")?;
             c.set_value("", &format!("\"{exe}\" {arg} \"%1\""))?;

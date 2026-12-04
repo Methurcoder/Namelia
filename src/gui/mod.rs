@@ -1,5 +1,5 @@
-//! Desktop app (Windows; also runs on macOS for development): tray icon + one window with the
-//! guide, search, rename and settings pages. The engine (watcher, model, IPC) runs in-process.
+//! Desktop app (Windows; also runs on macOS for development). The home and tray open
+//! separate search, settings, and history windows. The engine runs in-process.
 //! A second launch (Explorer menu, namelia:// URL) forwards its request to the running app.
 mod app;
 #[cfg(windows)]
@@ -9,7 +9,8 @@ use crate::core::Core;
 use crate::{config, daemon};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -114,85 +115,69 @@ pub fn action_from_json(v: &Value) -> Action {
 }
 
 /// Lock so that several processes started at once (multi-select in Explorer) elect one app.
-struct InstanceLock(PathBuf);
-
-impl InstanceLock {
-    fn try_acquire() -> Option<Self> {
-        let p = config::support_dir().join("app.lock");
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    let _ = write!(f, "{}", std::process::id());
-                    return Some(InstanceLock(p));
-                }
-                Err(_) => {
-                    let pid: Option<u32> = std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse().ok());
-                    if pid.is_none_or(|pid| !crate::platform::process_alive(pid)) {
-                        let _ = std::fs::remove_file(&p);
-                        continue;
-                    }
-                    return None;
-                }
-            }
-        }
-        None
-    }
+struct InstanceLock {
+    _file: File,
 }
 
-impl Drop for InstanceLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+impl InstanceLock {
+    fn try_acquire(path: &Path) -> Result<Option<Self>> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+            options.share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0);
+        }
+        let file = options.open(path).context("opening the app instance lock")?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(err)) => Err(err).context("locking the app instance"),
+        }
     }
 }
 
 fn forward(action: &Action) -> bool {
-    matches!(daemon::client(&action_json(action)), Some(Ok(_)))
+    matches!(daemon::client_with_timeout(&action_json(action), Duration::from_secs(1)), Some(Ok(_)))
 }
 
 pub fn launch(launch: Launch) -> Result<()> {
-    // Already running: hand the request over.
-    if forward(&launch.action) {
-        return Ok(());
-    }
-    // An engine without a desktop UI (e.g. Namelia.app's on macOS) owns the folders: never start a
-    // second watcher next to it.
-    if daemon::running() {
-        anyhow::bail!("another Namelia engine is already running (quit it first)");
-    }
-    let lock = match InstanceLock::try_acquire() {
-        Some(l) => l,
-        None => {
-            // Another process is starting the app right now: wait for it, then forward.
-            let t = Instant::now();
-            while t.elapsed() < Duration::from_secs(20) {
-                std::thread::sleep(Duration::from_millis(250));
-                if forward(&launch.action) {
-                    return Ok(());
-                }
-            }
+    let lock_path = config::support_dir().join("app.lock");
+    let started = Instant::now();
+    let _lock = loop {
+        if forward(&launch.action) {
+            return Ok(());
+        }
+        if let Some(lock) = InstanceLock::try_acquire(&lock_path)? {
+            break lock;
+        }
+        if started.elapsed() >= Duration::from_secs(20) {
             anyhow::bail!("Namelia is starting in another process");
         }
+        std::thread::sleep(Duration::from_millis(250));
     };
 
+    // A CLI engine without a GUI can own the folders too. Check once we know that no other GUI
+    // is bringing up its IPC endpoint, then let daemon startup reserve the endpoint atomically.
+    if daemon::running() {
+        if forward(&launch.action) {
+            return Ok(());
+        }
+        anyhow::bail!("another Namelia engine is already running (quit it first)");
+    }
     let core = Arc::new(Core::new()?);
     #[cfg(windows)]
-    if let Ok(exe) = std::env::current_exe() {
-        // Explorer menu + namelia:// always point at this copy (HKCU, no admin rights).
-        if let Err(e) = crate::platform::register_shell(&exe) {
-            core.log(format!("shell registration failed: {e:#}"));
+    if std::env::var_os("NAMELIA_SKIP_SHELL_REGISTRATION").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        if let Ok(exe) = std::env::current_exe() {
+            // Explorer menu + namelia:// point at the most recently launched normal copy.
+            if let Err(e) = crate::platform::register_shell(&exe) {
+                core.log(format!("shell registration failed: {e:#}"));
+            }
         }
     }
-    #[cfg(windows)]
-    if crate::platform::missing_bundled_vc_runtime(&crate::model::llama_server_path(&core.cfg())) {
-        offer_vc_runtime_download();
-    }
-    daemon::spawn_background(core.clone());
     let res = app::run(core.clone(), launch.action).context("desktop UI");
-    core.model.shutdown();
-    core.titles.shutdown();
-    core.semantic.shutdown();
-    drop(lock);
+    core.stop();
     res
 }
 
@@ -256,6 +241,17 @@ pub fn icon_rgba(size: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_lock_survives_empty_file_and_releases_with_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.lock");
+        let owner = InstanceLock::try_acquire(&path).unwrap().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        assert!(InstanceLock::try_acquire(&path).unwrap().is_none());
+        drop(owner);
+        assert!(InstanceLock::try_acquire(&path).unwrap().is_some());
+    }
     #[test]
     fn urls_and_args() {
         assert_eq!(parse_url("namelia://search?q=%E6%B5%B7%E3%81%AE%E5%86%99%E7%9C%9F"), Action::Search(Some("海の写真".into())));

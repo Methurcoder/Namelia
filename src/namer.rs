@@ -488,18 +488,26 @@ fn clean_line(s: &str) -> String {
 pub fn ocr_join(lines: &[OcrLine], max_chars: usize) -> String {
     let mut seen = std::collections::HashSet::new();
     let mut out = String::new();
+    let mut remaining = max_chars;
     for l in lines {
         let t = l.text.trim();
         if t.is_empty() || !seen.insert(norm_key(t)) {
             continue;
         }
-        if out.chars().count() + t.chars().count() > max_chars {
+        let len = t.chars().count();
+        if out.is_empty() && len > remaining {
+            out.extend(t.chars().take(remaining));
             break;
         }
-        if !out.is_empty() {
+        let separator = usize::from(!out.is_empty());
+        if len + separator > remaining {
+            break;
+        }
+        if separator != 0 {
             out.push('\n');
         }
         out.push_str(t);
+        remaining -= len + separator;
     }
     out
 }
@@ -1058,7 +1066,8 @@ fn generate_name(
         "type": "input_audio", "input_audio": {"data": data, "format": "wav"}
     })));
     let target_language = if ja { "Japanese" } else { "English" };
-    let image_adapter = ja && kind == Kind::Image && cfg.title_adapter().is_some();
+    let has_adapter = cfg.title_adapter().is_some();
+    let image_adapter = has_adapter && ja && kind == Kind::Image;
     // The learned OCR roles help most when a small amount of text could distract from the scene.
     let role_adapter = image_adapter && {
         let readable_lines = vis.ocr.iter().filter(|line| {
@@ -1144,8 +1153,9 @@ fn generate_name(
             "stop": ["\n", "\r"],
             "grammar": grammar
         });
-        if image_adapter && !role_adapter {
-            request["lora"] = json!([{"id": 0, "scale": 0.0}]);
+        if has_adapter {
+            let scale = if role_adapter { 1.0 } else { 0.0 };
+            request["lora"] = json!([{"id": 0, "scale": scale}]);
         }
         model.generate_title(cfg, &request)
     };
@@ -1467,7 +1477,7 @@ pub fn analyze(
             };
             ctx.candidates = vec![first.clone()];
         } else if kind == Kind::Video {
-            ctx.blank = true;
+            // Analysis failure is recorded above; only the visual/audio check marks a file blank.
             ctx.category = hints.name_category.unwrap_or("other").into();
             ctx.chosen = kind_label(&ctx.category, kind, ja);
             ctx.candidates = vec![ctx.chosen.clone()];
@@ -1766,6 +1776,9 @@ fn decide(
     cands.sort_by(|a, b| b.1.total_cmp(&a.1));
     cands.truncate(6);
     ctx.candidates = cands.iter().map(|c| c.0.clone()).collect();
+    if cands.is_empty() {
+        bail!("no usable filename candidates");
+    }
 
     // A single candidate, or an event name (a rule, not a guess): no model vote needed.
     if cands.len() == 1 || hints.event.is_some() {
@@ -1858,6 +1871,14 @@ mod tests {
         let m = select_ocr(&[l("ファイル 編集 表示 ウインドウ ヘルプ", 0.02), l("会議メモ", 0.06)], 5);
         assert_eq!(m.len(), 1);
     }
+    #[test]
+    fn ocr_preview_keeps_a_prefix_of_a_long_first_line() {
+        let line = "資料".repeat(100);
+        assert_eq!(ocr_join(&[l(&line, 0.08)], 19), line.chars().take(19).collect::<String>());
+        assert_eq!(ocr_join(&[l("資料", 0.08), l("次頁", 0.05)], 5), "資料\n次頁");
+        assert_eq!(ocr_join(&[l("資料", 0.08), l("次頁", 0.05)], 4), "資料");
+    }
+
     #[test]
     fn ocr_repairs_and_event_rules() {
         assert_eq!(fix_ocr("OpenAl DevDay［2026］"), "OpenAI DevDay 2026");

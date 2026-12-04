@@ -57,12 +57,12 @@ fn search_dialog(core: Arc<Core>) {
 }
 
 pub fn run(core: Arc<Core>) -> Result<()> {
-    daemon::spawn_background(core.clone());
+    daemon::spawn_background(core.clone())?;
 
     let mut event_loop = EventLoopBuilder::new().build();
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
 
-    let cfg = core.cfg();
+    let cfg = core.cfg_snapshot();
     let menu = Menu::new();
     let status = MenuItem::new("Namelia", false, None);
     let search = MenuItem::new("検索… / Search…", true, None);
@@ -88,7 +88,7 @@ pub fn run(core: Arc<Core>) -> Result<()> {
 
     let mut tray = None;
     let rx = MenuEvent::receiver();
-    let mut last_status = Instant::now() - Duration::from_secs(10);
+    let mut next_status = Instant::now();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(400));
         if let Event::NewEvents(StartCause::Init) = event {
@@ -99,15 +99,16 @@ pub fn run(core: Arc<Core>) -> Result<()> {
                 .build()
                 .ok();
         }
-        if last_status.elapsed() > Duration::from_secs(2) {
-            let c = core.cfg();
+        let now = Instant::now();
+        if now >= next_status {
+            let c = core.cfg_snapshot();
             status.set_text(format!(
                 "{} · {} · {}",
                 if core.paused.load(Ordering::SeqCst) { "一時停止中" } else { "監視中" },
                 if c.mode == Mode::Advanced { "d1-2B" } else { "d1-omni-600M" },
                 if core.model.is_loaded() { "model loaded" } else { "model idle" }
             ));
-            last_status = Instant::now();
+            next_status = now + Duration::from_secs(2);
         }
         while let Ok(ev) = rx.try_recv() {
             let id = ev.id;
@@ -126,7 +127,6 @@ pub fn run(core: Arc<Core>) -> Result<()> {
             } else if id == *adv.id() {
                 let mut c = core.cfg();
                 c.mode = if adv.is_checked() { Mode::Advanced } else { Mode::Standard };
-                core.model.shutdown();
                 if let Err(e) = core.set_cfg(c) {
                     notify("Namelia", &format!("{e:#}"));
                 }
@@ -139,10 +139,11 @@ pub fn run(core: Arc<Core>) -> Result<()> {
             } else if id == *settings.id() {
                 let _ = std::process::Command::new("/usr/bin/open").args(["-t"]).arg(config_path()).spawn();
             } else if id == *quit.id() {
-                core.model.shutdown();
+                core.stop();
                 let _ = std::fs::remove_file(crate::config::socket_path());
                 tray.take();
                 *control_flow = ControlFlow::Exit;
+                return;
             }
         }
     });

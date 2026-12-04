@@ -24,6 +24,7 @@ if [ "$name" = Namelia-macOS ]; then
     find "$app/Contents/MacOS/llama" -type f \( -name '*.dylib' -o -name llama-server \) \
       -exec codesign --force --options runtime --timestamp --sign "$NAMELIA_DEVELOPER_ID" {} \;
   fi
+  codesign --force --options runtime --timestamp --sign "$NAMELIA_DEVELOPER_ID" "$app/Contents/MacOS/ocr/namelia-ocr"
   codesign --force --options runtime --timestamp --sign "$NAMELIA_DEVELOPER_ID" "$app/Contents/MacOS/namelia-engine"
   codesign --force --options runtime --timestamp --sign "$NAMELIA_DEVELOPER_ID" "$app"
   codesign --verify --deep --strict "$app"

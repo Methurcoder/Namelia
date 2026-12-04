@@ -51,7 +51,10 @@ def inventory(archive, root, links):
             if kind not in (0, stat.S_IFREG, stat.S_IFLNK) or (kind == stat.S_IFLNK and not links):
                 raise ValueError(f"Unexpected file type in {archive}: {name}")
             with z.open(member) as data:
-                sha256 = hashlib.file_digest(data, "sha256").hexdigest()
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: data.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                sha256 = digest.hexdigest()
             entries[path] = {
                 "sha256": sha256,
                 "bytes": member.file_size,

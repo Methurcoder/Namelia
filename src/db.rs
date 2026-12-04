@@ -2,12 +2,23 @@
 //! optional OCR and search embeddings, and user feedback for SFT.
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+
+const FILE_CHANGE_LIMIT: usize = 256;
+const CONTENT_CANDIDATE_FILTER: &str =
+    "analyzed_at IS NULL OR auto_name IS NULL OR ocr_text IS NULL";
+
+#[derive(Default)]
+struct FileChanges {
+    generation: u64,
+    entries: VecDeque<(u64, i64)>,
+}
 
 pub struct Db {
     conn: Connection,
-    files_gen: AtomicU64,
+    file_changes: RefCell<FileChanges>,
 }
 
 #[allow(dead_code)]
@@ -26,6 +37,30 @@ pub struct FileRow {
     pub naming_ctx: Option<String>,
     pub analyzed_at: Option<i64>,
     pub capture_date: Option<String>,
+}
+
+pub(crate) struct IndexCandidate {
+    pub id: i64,
+    pub path: PathBuf,
+    pub kind: Option<String>,
+    pub analyzed_at: Option<i64>,
+    pub auto_named: bool,
+    pub ocr_text: Option<String>,
+    pub naming_ctx: Option<String>,
+}
+
+impl From<FileRow> for IndexCandidate {
+    fn from(row: FileRow) -> Self {
+        Self {
+            id: row.id,
+            path: row.path,
+            kind: row.kind,
+            analyzed_at: row.analyzed_at,
+            auto_named: row.auto_name.is_some(),
+            ocr_text: row.ocr_text,
+            naming_ctx: row.naming_ctx,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -108,41 +143,86 @@ impl Db {
              CREATE TABLE IF NOT EXISTS feedback(
                id INTEGER PRIMARY KEY, task TEXT NOT NULL, payload TEXT NOT NULL, ts INTEGER NOT NULL);",
         )?;
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS files_content_work ON files(id DESC)
+             WHERE {CONTENT_CANDIDATE_FILTER};
+             CREATE INDEX IF NOT EXISTS history_file_active ON history(file_id, id)
+             WHERE undone=0;"
+        ))?;
+        #[cfg(windows)]
+        conn.execute("UPDATE files SET btime=0 WHERE btime=-11644473600", [])?;
         Ok(Self {
             conn,
-            files_gen: AtomicU64::new(1),
+            file_changes: RefCell::default(),
         })
     }
 
-    fn bump_files(&self) {
-        self.files_gen.fetch_add(1, Ordering::Relaxed);
+    fn record_file_changes(&self, ids: impl IntoIterator<Item = i64>) {
+        let mut changes = self.file_changes.borrow_mut();
+        for id in ids {
+            changes.generation += 1;
+            let generation = changes.generation;
+            changes.entries.push_back((generation, id));
+            if changes.entries.len() > FILE_CHANGE_LIMIT {
+                changes.entries.pop_front();
+            }
+        }
     }
 
-    /// Generation stamp combining in-connection `files` mutations and SQLite `PRAGMA data_version`
-    /// (which bumps on commits from any other connection/process).
+    fn invalidate_file_changes(&self) {
+        let mut changes = self.file_changes.borrow_mut();
+        changes.generation += 1;
+        changes.entries.clear();
+    }
+
+    /// The local generation covers this connection, and data_version covers other connections.
     pub fn files_stamp(&self) -> Result<(u64, i64)> {
         let dv: i64 = self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        Ok((self.files_gen.load(Ordering::Relaxed), dv))
+        Ok((self.file_changes.borrow().generation, dv))
+    }
+
+    /// Each cache keeps its own cursor. A gap in the bounded journal requires a full reload.
+    pub(crate) fn changed_file_ids(&self, since: u64) -> Option<BTreeSet<i64>> {
+        let changes = self.file_changes.borrow();
+        if since > changes.generation
+            || changes.generation - since > changes.entries.len() as u64
+        {
+            return None;
+        }
+        Some(changes.entries.iter().filter(|(generation, _)| *generation > since)
+            .map(|(_, id)| *id).collect())
     }
 
     pub fn search_vectors(&self) -> Result<std::collections::HashMap<i64, ([u8; 32], Vec<f32>)>> {
+        let mut vectors = std::collections::HashMap::new();
+        self.visit_search_vectors(|id, key, vector| {
+            vectors.insert(id, (key, vector.to_vec()));
+        })?;
+        Ok(vectors)
+    }
+
+    pub(crate) fn visit_search_vectors(
+        &self, mut visit: impl FnMut(i64, [u8; 32], [f32; 384]),
+    ) -> Result<()> {
         let mut statement = self.conn.prepare("SELECT file_id, input_key, vector FROM search_vectors")?;
         let mut rows = statement.query([])?;
-        let mut vectors = std::collections::HashMap::new();
         while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
             let key: Vec<u8> = row.get(1)?;
             let vector: Vec<u8> = row.get(2)?;
-            if let Ok(key) = key.try_into() {
-                if vector.len() == 384 * 4 {
-                    let decoded: Vec<_> = vector.chunks_exact(4)
-                        .map(|v| f32::from_le_bytes(v.try_into().unwrap())).collect();
-                    if decoded.iter().all(|v| v.is_finite()) {
-                        vectors.insert(row.get(0)?, (key, decoded));
-                    }
-                }
+            let Ok(key) = key.try_into() else { continue };
+            if vector.len() != 384 * 4 {
+                continue;
+            }
+            let mut decoded = [0.0; 384];
+            for (value, bytes) in decoded.iter_mut().zip(vector.chunks_exact(4)) {
+                *value = f32::from_le_bytes(bytes.try_into().unwrap());
+            }
+            if decoded.iter().all(|v| v.is_finite()) {
+                visit(id, key, decoded);
             }
         }
-        Ok(vectors)
+        Ok(())
     }
 
     pub fn save_search_vectors(&mut self, entries: &[(i64, [u8; 32], Vec<f32>)]) -> Result<()> {
@@ -188,7 +268,7 @@ impl Db {
                     })
                     .optional()?;
                 match existing_inode {
-                    Some((id, old_path)) if !old_path.exists() => {
+                    Some((id, old_path)) if !old_path.exists() || crate::fsutil::spelling_changed(&old_path, p) => {
                         st_del_path.execute(params![&ps, id])?;
                         st_set_path.execute(params![&ps, id])?;
                     }
@@ -202,7 +282,7 @@ impl Db {
         }
         tx.commit()?;
         if count > 0 {
-            self.bump_files();
+            self.invalidate_file_changes();
         }
         Ok(count)
     }
@@ -243,21 +323,28 @@ impl Db {
     /// Record a file we have seen. Returns its row id.
     pub fn insert_seen(&self, p: &Path, dev: u64, inode: u64, btime: i64) -> Result<i64> {
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.conn.execute("DELETE FROM files WHERE path=?1", [s(p)])?;
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let removed: Option<i64> = tx.query_row(
+            "DELETE FROM files WHERE path=?1 RETURNING id", [s(p)], |row| row.get(0),
+        ).optional()?;
+        tx.execute(
             "INSERT INTO files(path, dev, inode, btime, original_name, seen_at) VALUES(?1,?2,?3,?4,?5,?6)",
             params![s(p), dev as i64, inode as i64, btime, name, now()],
         )?;
-        self.bump_files();
-        Ok(self.conn.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        self.record_file_changes(removed.into_iter().chain([id]));
+        Ok(id)
     }
 
     pub fn set_path(&self, id: i64, p: &Path) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM files WHERE path=?1 AND id<>?2", params![s(p), id])?;
-        self.conn
-            .execute("UPDATE files SET path=?1 WHERE id=?2", params![s(p), id])?;
-        self.bump_files();
+        let tx = self.conn.unchecked_transaction()?;
+        let removed: Option<i64> = tx.query_row(
+            "DELETE FROM files WHERE path=?1 AND id<>?2 RETURNING id", params![s(p), id], |row| row.get(0),
+        ).optional()?;
+        tx.execute("UPDATE files SET path=?1 WHERE id=?2", params![s(p), id])?;
+        tx.commit()?;
+        self.record_file_changes(removed.into_iter().chain([id]));
         Ok(())
     }
 
@@ -266,14 +353,28 @@ impl Db {
             "UPDATE files SET dev=?1, inode=?2, btime=?3 WHERE id=?4",
             params![dev as i64, inode as i64, btime, id],
         )?;
-        self.bump_files();
+        self.record_file_changes([id]);
+        Ok(())
+    }
+
+    /// An atomic save changed the inode at the same path. Keep the logical file's history.
+    pub fn replace_identity(&self, id: i64, dev: u64, inode: u64, btime: i64) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE files SET dev=?1, inode=?2, btime=?3, hash=NULL, ocr_text=NULL,
+             naming_ctx=NULL, analyzed_at=NULL, capture_date=NULL WHERE id=?4",
+            params![dev as i64, inode as i64, btime, id],
+        )?;
+        tx.execute("DELETE FROM search_vectors WHERE file_id=?1", [id])?;
+        tx.commit()?;
+        self.record_file_changes([id]);
         Ok(())
     }
 
     pub fn set_auto_name(&self, id: i64, name: Option<&str>) -> Result<()> {
         self.conn
             .execute("UPDATE files SET auto_name=?1 WHERE id=?2", params![name, id])?;
-        self.bump_files();
+        self.record_file_changes([id]);
         Ok(())
     }
 
@@ -291,14 +392,37 @@ impl Db {
             "UPDATE files SET hash=?1, kind=?2, ocr_text=?3, naming_ctx=?4, capture_date=?5, analyzed_at=?6 WHERE id=?7",
             params![hash, kind, ocr_text, naming_ctx, capture_date, now(), id],
         )?;
-        self.bump_files();
+        self.record_file_changes([id]);
         Ok(())
     }
 
     pub fn all_files(&self) -> Result<Vec<FileRow>> {
-        let mut st = self.conn.prepare(&format!("SELECT {FILE_COLS} FROM files"))?;
+        let mut st = self.conn.prepare(&format!("SELECT {FILE_COLS} FROM files ORDER BY id"))?;
         let rows = st.query_map([], file_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub(crate) fn content_index_page(&self, before: Option<i64>) -> Result<Vec<IndexCandidate>> {
+        let keyset = if before.is_some() { "AND id < ?1" } else { "" };
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT id, path, kind, analyzed_at, auto_name IS NOT NULL,
+                    CASE WHEN kind='video' OR kind IS NULL THEN ocr_text
+                         WHEN ocr_text IS NOT NULL THEN '' END,
+                    CASE WHEN analyzed_at IS NOT NULL AND auto_name IS NULL THEN naming_ctx END
+             FROM files WHERE ({CONTENT_CANDIDATE_FILTER}) {keyset} ORDER BY id DESC LIMIT 200"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(before), |row| {
+            Ok(IndexCandidate {
+                id: row.get(0)?,
+                path: PathBuf::from(row.get::<_, String>(1)?),
+                kind: row.get(2)?,
+                analyzed_at: row.get(3)?,
+                auto_named: row.get(4)?,
+                ocr_text: row.get(5)?,
+                naming_ctx: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn add_history(
@@ -326,6 +450,24 @@ impl Db {
             .query_map([limit as i64], hist_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn history_entry(&self, id: i64) -> Result<Option<HistoryRow>> {
+        Ok(self.conn.query_row(
+            "SELECT id, file_id, action, from_path, to_path, backup_path, ts, undone FROM history WHERE id=?1",
+            [id], hist_row,
+        ).optional()?)
+    }
+
+    pub(crate) fn history_to_restore(&self, id: i64) -> Result<Vec<HistoryRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT h.id, h.file_id, h.action, h.from_path, h.to_path, h.backup_path, h.ts, h.undone
+             FROM history AS target JOIN history AS h ON h.file_id=target.file_id
+             WHERE target.id=?1 AND target.undone=0 AND h.id>=?1 AND h.undone=0 ORDER BY h.id DESC"
+        )?;
+        let rows = stmt.query_map([id], hist_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn history_for_file(&self, file_id: i64) -> Result<Vec<HistoryRow>> {
@@ -436,6 +578,29 @@ mod tests {
         assert!(db.by_path(&p2).unwrap().is_none());
         assert!(db.by_path(&p2_moved).unwrap().is_some());
         assert_eq!(db.counts().unwrap().0, 2);
+    }
+
+    #[test]
+    fn atomic_replacement_keeps_history_and_resets_content_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&dir.path().join("replaced.sqlite")).unwrap();
+        let original = dir.path().join("IMG_0001.png");
+        let renamed = dir.path().join("notes.png");
+        let id = db.insert_seen(&original, 1, 10, 100).unwrap();
+        db.set_path(id, &renamed).unwrap();
+        db.set_auto_name(id, Some("notes.png")).unwrap();
+        db.add_history(id, "rename", &original, &renamed, None).unwrap();
+        db.set_analysis(id, "hash", "image", Some("old text"), Some("{}"), None).unwrap();
+        db.save_search_vectors(&[(id, [0; 32], vec![0.5; 384])]).unwrap();
+        db.replace_identity(id, 1, 11, 101).unwrap();
+
+        let row = db.by_path(&renamed).unwrap().unwrap();
+        assert_eq!((row.id, row.inode, row.btime), (id, 11, 101));
+        assert_eq!(row.original_name, "IMG_0001.png");
+        assert_eq!(row.auto_name.as_deref(), Some("notes.png"));
+        assert!(row.ocr_text.is_none() && row.analyzed_at.is_none() && row.hash.is_none());
+        assert!(!db.search_vectors().unwrap().contains_key(&id));
+        assert_eq!(db.history(10, false).unwrap()[0].file_id, id);
     }
 
     #[test]

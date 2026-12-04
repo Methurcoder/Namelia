@@ -1,6 +1,176 @@
 {
   "sourceLanguage": "ja",
   "strings": {
+    "追加の画像を確認中…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking more images…"
+          }
+        }
+      }
+    },
+    "確認した画像では「%@」に一致するものはありません": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matches for “%@” in the images checked so far."
+          }
+        }
+      }
+    },
+    "検索結果を10件表示": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show 10 more results"
+          }
+        }
+      }
+    },
+    "未確認の画像を最大40枚追加で調べます": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check up to 40 more images"
+          }
+        }
+      }
+    },
+    "検索エンジンに接続できませんでした。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not connect to the search engine."
+          }
+        }
+      }
+    },
+    "設定を読み込めませんでした。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Settings could not be loaded."
+          }
+        }
+      }
+    },
+    "推奨": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recommended"
+          }
+        }
+      }
+    },
+    "はじめる": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Get started"
+          }
+        }
+      }
+    },
+    "保存中…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saving…"
+          }
+        }
+      }
+    },
+    "あとから設定で変更できます。モデルは必要になったときにダウンロードします。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can change your choice in Settings. The model downloads when first needed."
+          }
+        }
+      }
+    },
+    "搭載メモリ %@ · 現在利用可能な目安 %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installed memory: %1$@ · Estimated available: %2$@"
+          }
+        }
+      }
+    },
+    "2Bを動かすにはメモリに余裕がありません。600Mを推奨します。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "There is little memory to spare for 2B. 600M is recommended."
+          }
+        }
+      }
+    },
+    "メモリに余裕がありません。600Mでもモデルを起動できない場合があります。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Available memory is low. Even 600M may have trouble starting."
+          }
+        }
+      }
+    },
+    "速度・省メモリ重視 · 約0.9 GB": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Faster, lower memory use · about 0.9 GB"
+          }
+        }
+      }
+    },
+    "精度重視 · 約1.8 GB": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Higher accuracy · about 1.8 GB"
+          }
+        }
+      }
+    },
+    "画像の内容から探すなら2Bの方が正確です。600Mはより高速で、メモリの消費も少なくなります。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2B is more accurate when searching by image content. 600M is faster and uses less memory."
+          }
+        }
+      }
+    },
+    "検索モデルを選ぶ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a search model"
+          }
+        }
+      }
+    },
     "%@ に%lld件集中": {
       "localizations": {
         "en": {
@@ -1529,6 +1699,46 @@
         }
       }
     },
+    "画像の内容を確認中… (%lld/%lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking image contents… (%lld/%lld)"
+          }
+        }
+      }
+    },
+    "もっと見る": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show more"
+          }
+        }
+      }
+    },
+    "AIが比較する候補数: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Number of candidates checked by AI: %lld"
+          }
+        }
+      }
+    },
+    "追加ファイルを検索中…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Searching additional files…"
+          }
+        }
+      }
+    },
     "意味検索で照合中…": {
       "localizations": {
         "en": {
@@ -2235,6 +2445,46 @@
           "stringUnit": {
             "state": "translated",
             "value": "High accuracy (recommended) • d1-2B, about 1.8 GB"
+          }
+        }
+      }
+    },
+    "ファイルとその他の拡張子も含めて検索": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Include files and other extensions"
+          }
+        }
+      }
+    },
+    "ファイルも含めて検索": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Include files"
+          }
+        }
+      }
+    },
+    "その他の拡張子も含めて検索": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Include other extensions"
+          }
+        }
+      }
+    },
+    "常に .log などの拡張子を検索に含める": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Always include extensions such as .log in searches"
           }
         }
       }

@@ -4,7 +4,7 @@ English | [日本語](README.md)
 
 A **fully local** resident app for macOS and Windows that names your images, videos, documents and recordings automatically and lets you find them in plain words.
 The engine is written in Rust. The UI is Swift on macOS (menu bar, settings, search, Finder integration) and Rust/egui on Windows (system tray, settings, search, Explorer integration).
-Names come from LiquidAI's generative models **LFM3-Omni-2B** (default) or **LFM2.5-VL-450M** (lightweight), which write a short title from a photo or from video frames. When Omni analyzes a video it also listens to the audio. PDF, Word, PowerPoint, Excel and audio files can be named too. Search uses **d1-2B** (default) or **d1-omni-600M** (lightweight).
+Names come from LiquidAI's generative models **LFM2.5-VL-450M** (lightweight, default) or **LFM3-Omni-2B**, which write a short title from a photo or from video frames. When Omni analyzes a video it also listens to the audio. PDF, Word, PowerPoint, Excel and audio files can be named too. Search uses **d1-omni-600M** (lightweight, default) or **d1-2B**.
 
 ## macOS (Apple silicon, macOS 15 or later)
 
@@ -148,3 +148,5 @@ Edits to a name that describes a whole conversation are recorded as examples of 
 ## License
 
 Namelia itself is under the [MIT License](LICENSE). For bundled libraries and models, see the [third-party notices](packaging/THIRD_PARTY_NOTICES.txt).
+
+See [DATA_LICENSES.md](DATA_LICENSES.md) for the image-search training data and experimental model terms.

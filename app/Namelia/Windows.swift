@@ -5,18 +5,22 @@ import UniformTypeIdentifiers
 
 /// AppKit-managed windows shared by the menu bar, Dock, App Intents, and Finder services.
 @MainActor
-final class Windows {
+final class Windows: NSObject, NSWindowDelegate {
     static let shared = Windows()
     private var guideWindow: NSWindow?
     private var renamePicker: NSOpenPanel?
     private var searchWindow: NSWindow?
     private var renameWindows: [NSWindow] = []
+    private var renameTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    let settingsStore = SettingsStore()
+    private let updateStore = UpdateStore()
     let searchModel = SearchModel()
 
     func showGuide() {
         if guideWindow == nil {
             let content = NSHostingView(rootView: GuideView(
                 state: .shared,
+                settingsStore: settingsStore,
                 chooseFiles: { [weak self] in self?.chooseFilesToRename(fromGuide: true) },
                 tidy: { [weak self] in self?.tidyFolder() },
                 search: { [weak self] in self?.showSearch() },
@@ -114,7 +118,8 @@ final class Windows {
                 backing: .buffered, defer: false)
             w.title = String(localized: "Namelia 設定")
             w.isReleasedWhenClosed = false
-            w.contentView = NSHostingView(rootView: SettingsView())
+            w.delegate = self
+            w.contentView = NSHostingView(rootView: SettingsView(store: settingsStore, update: updateStore))
             w.contentMinSize = NSSize(width: 690, height: 440)
             w.center()
             settingsWindow = w
@@ -200,10 +205,21 @@ final class Windows {
         model.close = { [weak w] in w?.close() }
         w.contentView = NSHostingView(rootView: RenameView(model: model))
         w.center()
+        w.delegate = self
         renameWindows.append(w)
         NSApp.activate(ignoringOtherApps: true)
         w.makeKeyAndOrderFront(nil)
-        Task { await model.load() }
+        renameTasks[ObjectIdentifier(w)] = Task { await model.load() }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === settingsWindow {
+            settingsStore.flush()
+        } else {
+            renameTasks.removeValue(forKey: ObjectIdentifier(window))?.cancel()
+            renameWindows.removeAll { $0 === window }
+        }
     }
 }
 

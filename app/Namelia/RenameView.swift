@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 
 @MainActor
 final class RenameItem: ObservableObject, Identifiable {
@@ -20,21 +21,25 @@ final class RenameItem: ObservableObject, Identifiable {
         self.expanded = expanded
     }
 
-    var finalName: String { useCustom ? custom.trimmingCharacters(in: .whitespaces) : choice }
+    var finalName: String { (useCustom || options.isEmpty) ? custom.trimmingCharacters(in: .whitespaces) : choice }
 }
 
 @MainActor
 final class RenameModel: ObservableObject {
-    @Published var items: [RenameItem]
+    let items: [RenameItem]
     @Published var applying = false
     @Published var appliedCount = 0
     /// Bulk dry run of a folder: every file gets a checkbox and only checked ones are renamed.
     let selectable: Bool
     var close: () -> Void = {}
+    private var itemChanges: AnyCancellable?
 
     init(urls: [URL], selectable: Bool = false) {
         items = urls.map { RenameItem(url: $0, expanded: !selectable) }
         self.selectable = selectable
+        itemChanges = Publishers.MergeMany(items.map(\.objectWillChange)).sink { [weak self] in
+            self?.objectWillChange.send()
+        }
     }
 
     private var pending: [RenameItem] { items.filter { $0.include && $0.result == nil && !$0.loading && !$0.finalName.isEmpty } }
@@ -58,7 +63,7 @@ final class RenameModel: ObservableObject {
                 let item = items[next]; next += 1
                 group.addTask { await self.propose(item) }
             }
-            while await group.next() != nil {
+            while await group.next() != nil && !Task.isCancelled {
                 if next < items.count {
                     let item = items[next]; next += 1
                     group.addTask { await self.propose(item) }
@@ -68,19 +73,26 @@ final class RenameModel: ObservableObject {
     }
 
     private func propose(_ item: RenameItem) async {
+        guard !Task.isCancelled else { return }
+        let cancel = SearchCancellation()
         do {
-            let r = try await Engine.shared.json([NameProposal].self, ["name", "--json", item.url.path])
+            let r = try await withTaskCancellationHandler {
+                try await Engine.shared.json([NameProposal].self, ["name", "--json", item.url.path], cancel: cancel)
+            } onCancel: {
+                cancel.cancel()
+            }
             if let p = r.first {
                 if let e = p.error { item.error = e }
                 item.options = p.options ?? (p.name.map { [$0] } ?? [])
                 item.choice = item.options.first ?? ""
                 item.custom = (item.choice as NSString).deletingPathExtension
             }
+        } catch is CancellationError {
+            return
         } catch {
             item.error = error.localizedDescription
         }
         item.loading = false
-        objectWillChange.send()
     }
 
     func apply() async {

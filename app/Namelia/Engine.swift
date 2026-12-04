@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import os
 
 /// Bridge to the embedded Rust engine (`Contents/MacOS/namelia-engine`).
 /// The engine runs as a resident daemon; one-shot commands talk to it over its local socket.
@@ -9,8 +10,10 @@ final class Engine: @unchecked Sendable {
     let binary: URL = Bundle.main.url(forAuxiliaryExecutable: "namelia-engine")
         ?? URL(fileURLWithPath: NSHomeDirectory() + "/.local/bin/namelia")
 
-    private var daemon: Process?
-    private var quitting = false
+    @MainActor private var daemon: Process?
+    @MainActor private var quitting = false
+    @MainActor private var starting = false
+    @MainActor private var restart: Task<Void, Never>?
     private let socketLock = NSLock()
     private var cachedSocketPath: String?
 
@@ -32,8 +35,34 @@ final class Engine: @unchecked Sendable {
 
     // MARK: daemon
 
+    @MainActor
     func startDaemon() {
-        guard !quitting, daemon?.isRunning != true else { return }
+        guard !quitting, !starting, daemon?.isRunning != true else { return }
+        starting = true
+        Task { @MainActor in
+            defer { starting = false }
+            // A CLI daemon can already own this profile. Check it without spawning another engine.
+            if (try? await status()) != nil {
+                scheduleDaemonCheck()
+            } else if !quitting {
+                launchDaemon()
+            }
+        }
+    }
+
+    @MainActor
+    private func scheduleDaemonCheck() {
+        guard !quitting else { return }
+        restart?.cancel()
+        restart = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(10)) }
+            catch { return }
+            self?.startDaemon()
+        }
+    }
+
+    @MainActor
+    private func launchDaemon() {
         let p = Process()
         p.executableURL = binary
         p.arguments = ["daemon"]
@@ -48,25 +77,36 @@ final class Engine: @unchecked Sendable {
             p.standardOutput = h
             p.standardError = h
         }
-        p.terminationHandler = { [weak self] _ in
-            guard let self, !self.quitting else { return }
-            self.setSocketPath(nil)
-            // Restart after a pause (e.g. crash, or a CLI daemon that has since exited).
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self.startDaemon() }
+        p.terminationHandler = { [weak self] exited in
+            Task { @MainActor in
+                guard let self, self.daemon === exited else { return }
+                self.daemon = nil
+                self.setSocketPath(nil)
+                self.scheduleDaemonCheck()
+            }
         }
         do {
             try p.run()
             daemon = p
         } catch {
             NSLog("Namelia: cannot start engine: \(error)")
+            scheduleDaemonCheck()
         }
     }
 
-    func stopDaemon() {
+    @MainActor
+    func stopDaemon() async {
         quitting = true
-        setSocketPath(nil)
-        daemon?.terminate()
-        daemon?.waitUntilExit()
+        restart?.cancel()
+        defer { setSocketPath(nil) }
+        guard let daemon, daemon.isRunning else { return }
+        // The daemon validates its PID. A CLI daemon sharing this profile stays running.
+        _ = try? await ipc(["cmd": "shutdown", "pid": daemon.processIdentifier], timeout: 2)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while daemon.isRunning && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        // If IPC was unavailable, the engine will notice the app's exit and stop itself.
     }
 
     private func getSocketPath() -> String? {
@@ -83,13 +123,21 @@ final class Engine: @unchecked Sendable {
 
     // MARK: direct Unix socket IPC
 
-    private func openUnixSocket(path sockPath: String) throws -> Int32 {
+    private enum IPCUnavailable: Error { case connection }
+
+    private func openUnixSocket(path sockPath: String, readTimeout: Int = 20) throws -> Int32 {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            throw EngineError("socket open failed")
+            throw IPCUnavailable.connection
         }
         var noSigPipe: Int32 = 1
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        var sendTimeout = timeval(tv_sec: 5, tv_usec: 0)
+        var receiveTimeout = timeval(tv_sec: readTimeout, tv_usec: 0)
+        let timeoutLength = socklen_t(MemoryLayout<timeval>.size)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, timeoutLength)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, timeoutLength)
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -115,19 +163,24 @@ final class Engine: @unchecked Sendable {
         guard connected == 0 else {
             Darwin.close(fd)
             setSocketPath(nil)
-            throw EngineError("socket connect failed")
+            throw IPCUnavailable.connection
         }
         return fd
     }
 
-    private func writeLine(fd: Int32, payload: [String: Any]) throws {
-        var sendData = try JSONSerialization.data(withJSONObject: payload)
-        sendData.append(0x0a)
+    private func requestLine(_ payload: [String: Any]) throws -> Data {
+        var data = try JSONSerialization.data(withJSONObject: payload)
+        data.append(0x0a)
+        return data
+    }
+
+    private func writeLine(fd: Int32, data sendData: Data) throws {
         let wrote = sendData.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return false }
             var offset = 0
             while offset < sendData.count {
                 let n = Darwin.write(fd, base.advanced(by: offset), sendData.count - offset)
+                if n < 0 && errno == EINTR { continue }
                 if n <= 0 { return false }
                 offset += n
             }
@@ -138,16 +191,17 @@ final class Engine: @unchecked Sendable {
         }
     }
 
-    private func ipc(_ payload: [String: Any]) async throws -> Data {
+    private func ipc(_ payload: [String: Any], timeout: Int = 20) async throws -> Data {
         guard let sockPath = getSocketPath(), !sockPath.isEmpty else {
             throw EngineError("socket unavailable")
         }
+        let line = try requestLine(payload)
         return try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let fd = try self.openUnixSocket(path: sockPath)
+                    let fd = try self.openUnixSocket(path: sockPath, readTimeout: timeout)
                     defer { Darwin.close(fd) }
-                    try self.writeLine(fd: fd, payload: payload)
+                    try self.writeLine(fd: fd, data: line)
 
                     var resp = Data()
                     var buf = [UInt8](repeating: 0, count: 4096)
@@ -156,6 +210,8 @@ final class Engine: @unchecked Sendable {
                         if n > 0 {
                             resp.append(buf, count: n)
                             if buf[0..<n].contains(0x0a) { break }
+                        } else if n < 0 && errno == EINTR {
+                            continue
                         } else {
                             break
                         }
@@ -203,105 +259,159 @@ final class Engine: @unchecked Sendable {
         folder: URL? = nil,
         media: String? = nil,
         includeFolders: Bool = false,
+        includeFiles: Bool = false,
+        includeOtherExtensions: Bool = false,
         cancel: SearchCancellation,
         onUpdate: @escaping @Sendable (SearchProgress) -> Void
+    ) async throws -> SearchPage {
+        var scope: [String: Any] = [:]
+        if let folder { scope["folder"] = folder.path }
+        if let media { scope["media"] = media }
+        if includeFolders { scope["include_folders"] = true }
+        if includeFiles { scope["include_files"] = true }
+        if includeOtherExtensions { scope["include_other_extensions"] = true }
+
+        if let sockPath = try await searchSocket(cancel: cancel) {
+            do {
+                return try await receiveSearchStream(
+                    ["cmd": "search_stream", "query": query, "limit": limit, "scope": scope, "continue_images": true],
+                    socket: sockPath, cancel: cancel, onUpdate: onUpdate
+                )
+            } catch is IPCUnavailable {
+                // No request reached the daemon, so the CLI may handle this search.
+            }
+        }
+        let hits = try await searchCommand(
+            query: query, limit: limit, folder: folder, media: media,
+            includeFolders: includeFolders, includeFiles: includeFiles,
+            includeOtherExtensions: includeOtherExtensions, cancel: cancel
+        )
+        return SearchPage(hits: hits, visualCursor: nil)
+    }
+
+    func searchMoreImages(
+        cursor: SearchVisualCursor,
+        cancel: SearchCancellation,
+        onUpdate: @escaping @Sendable (SearchProgress) -> Void
+    ) async throws -> SearchPage {
+        guard let sockPath = try await searchSocket(cancel: cancel) else {
+            throw EngineError(String(localized: "検索エンジンに接続できませんでした。"))
+        }
+        let payload = ["id": cursor.id, "offset": cursor.offset, "remaining": cursor.remaining] as [String: Any]
+        return try await receiveSearchStream(["cmd": "search_more_images", "cursor": payload],
+                                             socket: sockPath, cancel: cancel, onUpdate: onUpdate)
+    }
+
+    private func searchSocket(cancel: SearchCancellation) async throws -> String? {
+        guard !cancel.isCancelled else { throw CancellationError() }
+        if let path = getSocketPath(), !path.isEmpty { return path }
+
+        // A URL can open the search window before the app-owned daemon binds its socket.
+        // CLI fallback would return results without an image continuation in that case.
+        await startDaemon()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        repeat {
+            guard !cancel.isCancelled else { throw CancellationError() }
+            _ = try? await status()
+            if let path = getSocketPath(), !path.isEmpty { return path }
+            try await Task.sleep(for: .milliseconds(100))
+        } while ContinuousClock.now < deadline
+        return nil
+    }
+
+    private func receiveSearchStream(
+        _ payload: [String: Any],
+        socket sockPath: String,
+        cancel: SearchCancellation,
+        onUpdate: @escaping @Sendable (SearchProgress) -> Void
+    ) async throws -> SearchPage {
+        let line = try requestLine(payload)
+        return try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    // A cold model download can take up to 15 minutes.
+                    let fd = try self.openUnixSocket(path: sockPath, readTimeout: 960)
+                    defer {
+                        cancel.detach(fd: fd)
+                        Darwin.close(fd)
+                    }
+                    guard cancel.attach(fd: fd) else {
+                        cont.resume(throwing: CancellationError())
+                        return
+                    }
+                    try self.writeLine(fd: fd, data: line)
+
+                    struct StreamLine: Decodable {
+                        let ok: Bool
+                        let partial: Bool?
+                        let hits: [Hit]?
+                        let visualCursor: SearchVisualCursor?
+                        let stage: String?
+                        let done: Int?
+                        let total: Int?
+                        let error: String?
+                    }
+                    let decoder = JSONDecoder()
+                    decoder.keyDecodingStrategy = .convertFromSnakeCase
+
+                    var buffer = Data()
+                    var chunk = [UInt8](repeating: 0, count: 4096)
+                    while true {
+                        let n = Darwin.read(fd, &chunk, chunk.count)
+                        if n > 0 {
+                            buffer.append(chunk, count: n)
+                            while let nl = buffer.firstIndex(of: 0x0a) {
+                                let lineData = buffer.subdata(in: buffer.startIndex..<nl)
+                                buffer.removeSubrange(buffer.startIndex...nl)
+                                guard !lineData.isEmpty else { continue }
+                                let msg = try decoder.decode(StreamLine.self, from: lineData)
+                                if !msg.ok {
+                                    throw EngineError(msg.error ?? "daemon error")
+                                }
+                                if msg.partial == true {
+                                    onUpdate(SearchProgress(
+                                        hits: msg.hits ?? [],
+                                        stage: msg.stage ?? "",
+                                        done: msg.done ?? 0,
+                                        total: msg.total ?? 0
+                                    ))
+                                } else {
+                                    cont.resume(returning: SearchPage(hits: msg.hits ?? [], visualCursor: msg.visualCursor))
+                                    return
+                                }
+                            }
+                        } else if cancel.isCancelled {
+                            cont.resume(throwing: CancellationError())
+                            return
+                        } else if n < 0 && errno == EINTR {
+                            continue
+                        } else {
+                            cont.resume(throwing: EngineError("search connection ended before a result arrived"))
+                            return
+                        }
+                    }
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func search(
+        query: String,
+        limit: Int = 30,
+        folder: URL? = nil,
+        media: String? = nil,
+        includeFolders: Bool = false,
+        includeFiles: Bool = false,
+        includeOtherExtensions: Bool = false
     ) async throws -> [Hit] {
         var scope: [String: Any] = [:]
         if let folder { scope["folder"] = folder.path }
         if let media { scope["media"] = media }
         if includeFolders { scope["include_folders"] = true }
-
-        if getSocketPath() == nil {
-            _ = try? await status()
-        }
-        if cancel.isCancelled {
-            throw CancellationError()
-        }
-
-        if let sockPath = getSocketPath(), !sockPath.isEmpty {
-            let payload: [String: Any] = ["cmd": "search_stream", "query": query, "limit": limit, "scope": scope]
-            do {
-                return try await withCheckedThrowingContinuation { cont in
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        do {
-                            let fd = try self.openUnixSocket(path: sockPath)
-                            defer {
-                                cancel.detach(fd: fd)
-                                Darwin.close(fd)
-                            }
-                            guard cancel.attach(fd: fd) else {
-                                cont.resume(throwing: CancellationError())
-                                return
-                            }
-                            try self.writeLine(fd: fd, payload: payload)
-
-                            struct StreamLine: Decodable {
-                                let ok: Bool
-                                let partial: Bool?
-                                let hits: [Hit]?
-                                let stage: String?
-                                let done: Int?
-                                let total: Int?
-                                let error: String?
-                            }
-                            let decoder = JSONDecoder()
-                            decoder.keyDecodingStrategy = .convertFromSnakeCase
-
-                            var buffer = Data()
-                            var chunk = [UInt8](repeating: 0, count: 4096)
-                            while true {
-                                let n = Darwin.read(fd, &chunk, chunk.count)
-                                if n > 0 {
-                                    buffer.append(chunk, count: n)
-                                    while let nl = buffer.firstIndex(of: 0x0a) {
-                                        let lineData = buffer.subdata(in: buffer.startIndex..<nl)
-                                        buffer.removeSubrange(buffer.startIndex...nl)
-                                        guard !lineData.isEmpty else { continue }
-                                        let msg = try decoder.decode(StreamLine.self, from: lineData)
-                                        if !msg.ok {
-                                            throw EngineError(msg.error ?? "daemon error")
-                                        }
-                                        if msg.partial == true {
-                                            onUpdate(SearchProgress(
-                                                hits: msg.hits ?? [],
-                                                stage: msg.stage ?? "",
-                                                done: msg.done ?? 0,
-                                                total: msg.total ?? 0
-                                            ))
-                                        } else {
-                                            cont.resume(returning: msg.hits ?? [])
-                                            return
-                                        }
-                                    }
-                                } else if cancel.isCancelled {
-                                    cont.resume(throwing: CancellationError())
-                                    return
-                                } else {
-                                    cont.resume(throwing: EngineError("invalid daemon response"))
-                                    return
-                                }
-                            }
-                        } catch {
-                            cont.resume(throwing: error)
-                        }
-                    }
-                }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                if cancel.isCancelled {
-                    throw CancellationError()
-                }
-            }
-        }
-        return try await search(query: query, limit: limit, folder: folder, media: media, includeFolders: includeFolders)
-    }
-
-    func search(query: String, limit: Int = 30, folder: URL? = nil, media: String? = nil, includeFolders: Bool = false) async throws -> [Hit] {
-        var scope: [String: Any] = [:]
-        if let folder { scope["folder"] = folder.path }
-        if let media { scope["media"] = media }
-        if includeFolders { scope["include_folders"] = true }
+        if includeFiles { scope["include_files"] = true }
+        if includeOtherExtensions { scope["include_other_extensions"] = true }
         if let data = try? await ipc(["cmd": "search", "query": query, "limit": limit, "scope": scope]) {
             struct SearchEnvelope: Decodable { let hits: [Hit] }
             let d = JSONDecoder()
@@ -310,12 +420,27 @@ final class Engine: @unchecked Sendable {
                 return env.hits
             }
         }
+        return try await searchCommand(
+            query: query, limit: limit, folder: folder, media: media,
+            includeFolders: includeFolders, includeFiles: includeFiles, includeOtherExtensions: includeOtherExtensions
+        )
+    }
+
+    private func searchCommand(
+        query: String, limit: Int, folder: URL?, media: String?, includeFolders: Bool,
+        includeFiles: Bool, includeOtherExtensions: Bool, cancel: SearchCancellation? = nil
+    ) async throws -> [Hit] {
         var args = ["search", "--json", "-n", String(limit)]
         if let folder { args += ["--folder", folder.path] }
         if let media { args += ["--media", media] }
         if includeFolders { args += ["--include-folders"] }
+        if includeFiles { args += ["--include-files"] }
+        if includeOtherExtensions { args += ["--include-other-extensions"] }
         args += ["--", query]
-        return try await json([Hit].self, args)
+        let data = try await run(args, cancel: cancel)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode([Hit].self, from: data)
     }
 
     func recordOpened(query: String, path: String, shown: [String]) async {
@@ -330,7 +455,8 @@ final class Engine: @unchecked Sendable {
     // MARK: one-shot commands
 
     @discardableResult
-    func run(_ args: [String], input: Data? = nil) async throws -> Data {
+    func run(_ args: [String], input: Data? = nil, cancel: SearchCancellation? = nil) async throws -> Data {
+        if cancel?.isCancelled == true { throw CancellationError() }
         let binary = self.binary
         let env = environment
         return try await withCheckedThrowingContinuation { cont in
@@ -348,31 +474,49 @@ final class Engine: @unchecked Sendable {
                     cont.resume(throwing: error)
                     return
                 }
-                if let inPipe, let input {
-                    inPipe.fileHandleForWriting.write(input)
-                    try? inPipe.fileHandleForWriting.close()
-                }
-                var errData = Data()
+                if cancel?.attach(process: p) == false, p.isRunning { p.terminate() }
+                defer { cancel?.detach(process: p) }
+
+                let stderr = OSAllocatedUnfairLock(initialState: Data())
+                let inputFailure = OSAllocatedUnfairLock(initialState: String?.none)
                 let group = DispatchGroup()
-                group.enter()
-                DispatchQueue.global().async {
-                    errData = err.fileHandleForReading.readDataToEndOfFile()
-                    group.leave()
+                if let inPipe, let input {
+                    DispatchQueue.global().async(group: group) {
+                        let writer = inPipe.fileHandleForWriting
+                        defer { try? writer.close() }
+                        do {
+                            let fd = writer.fileDescriptor
+                            guard Darwin.fcntl(fd, F_SETNOSIGPIPE, 1) != -1 else {
+                                throw EngineError("could not configure engine input pipe")
+                            }
+                            try writer.write(contentsOf: input)
+                        } catch {
+                            inputFailure.withLock { $0 = error.localizedDescription }
+                        }
+                    }
+                }
+                DispatchQueue.global().async(group: group) {
+                    let data = err.fileHandleForReading.readDataToEndOfFile()
+                    stderr.withLock { $0 = data }
                 }
                 let data = out.fileHandleForReading.readDataToEndOfFile()
                 group.wait()
                 p.waitUntilExit()
-                if p.terminationStatus == 0 {
-                    cont.resume(returning: data)
+                if cancel?.isCancelled == true {
+                    cont.resume(throwing: CancellationError())
+                } else if p.terminationStatus != 0 {
+                    cont.resume(throwing: EngineError(String(decoding: stderr.withLock { $0 }, as: UTF8.self)))
+                } else if let error = inputFailure.withLock({ $0 }) {
+                    cont.resume(throwing: EngineError(error))
                 } else {
-                    cont.resume(throwing: EngineError(String(decoding: errData, as: UTF8.self)))
+                    cont.resume(returning: data)
                 }
             }
         }
     }
 
-    func json<T: Decodable>(_ type: T.Type, _ args: [String]) async throws -> T {
-        let data = try await run(args)
+    func json<T: Decodable>(_ type: T.Type, _ args: [String], cancel: SearchCancellation? = nil) async throws -> T {
+        let data = try await run(args, cancel: cancel)
         let d = JSONDecoder()
         d.keyDecodingStrategy = .convertFromSnakeCase
         return try d.decode(T.self, from: data)
@@ -401,6 +545,7 @@ final class SearchCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var activeFD: Int32 = -1
+    private var activeProcess: Process?
 
     var isCancelled: Bool {
         lock.lock()
@@ -422,27 +567,55 @@ final class SearchCancellation: @unchecked Sendable {
         lock.unlock()
     }
 
+    func attach(process: Process) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled { return false }
+        activeProcess = process
+        return true
+    }
+
+    func detach(process: Process) {
+        lock.lock()
+        if activeProcess === process { activeProcess = nil }
+        lock.unlock()
+    }
+
     func cancel() {
         lock.lock()
+        defer { lock.unlock() }
         cancelled = true
-        let fd = activeFD
-        lock.unlock()
-        if fd >= 0 {
-            Darwin.shutdown(fd, SHUT_RDWR)
+        if activeFD >= 0 {
+            // Detach must finish before the reader can close and release this descriptor.
+            Darwin.shutdown(activeFD, SHUT_RDWR)
         }
+        if let process = activeProcess, process.isRunning { process.terminate() }
     }
 }
 
-struct Hit: Codable, Identifiable, Hashable {
+struct SearchVisualCursor: Decodable, Sendable {
+    let id: String
+    let offset: Int
+    let remaining: Int
+}
+
+struct SearchPage: Sendable {
+    let hits: [Hit]
+    let visualCursor: SearchVisualCursor?
+}
+
+struct Hit: Codable, Identifiable, Hashable, Sendable {
     let path: String
     let score: Double
     let kind: String
     let date: String?
     let weak: Bool?
+    let snippet: String?
     var id: String { path }
     var url: URL { URL(fileURLWithPath: path) }
     var isWeak: Bool { weak ?? false }
     var isFolder: Bool { kind == "folder" }
+    var isExtra: Bool { kind == "other" }
 }
 
 struct NameProposal: Codable {
@@ -460,6 +633,7 @@ struct DaemonStatus: Codable {
     let searchModelLoaded: Bool?
     let searchModelLoading: Bool?
     let showSearchFolders: Bool?
+    let searchOtherExtensions: Bool?
     let watching: [String]?
     let socket: String?
 }
@@ -493,6 +667,7 @@ struct NameliaSettings: Codable, Equatable {
     var autoRename: Bool
     var renameOnlyGenericNames: Bool
     var mode: String
+    var searchModelChoicePending: Bool?
     var namingMode: String?
     var nameLanguage: String
     var nameMaxChars: Int
@@ -507,6 +682,7 @@ struct NameliaSettings: Codable, Equatable {
     var searchUseImages: Bool
     var searchSemantic: Bool?
     var showSearchFolders: Bool?
+    var searchOtherExtensions: Bool?
     var searchEmbeddingGguf: String?
     var notify: Bool
     var collectFeedback: Bool

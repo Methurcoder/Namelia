@@ -1,9 +1,17 @@
+# Build output
 target/
+dist/
+__pycache__/
+
+# Not part of the program: promo videos/stills, the download website, and other output
+promo/
+site/
+output/
+outputs/
+.wrangler/
+
+# Local data and editor/OS files
 *.jsonl
 xcuserdata/
 *.xcuserstate
-dist/
-promo/out/
 .DS_Store
-.wrangler/
-__pycache__/

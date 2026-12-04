@@ -4,7 +4,7 @@
 
 macOS / Windows で常駐する、**完全ローカル** な画像・動画・書類・音声の自動命名＆自然文検索アプリです。
 エンジンは Rust です。画面は macOS では Swift（メニューバー・設定・検索・Finder 連携）、Windows では Rust の egui（タスクトレイ・設定・検索・エクスプローラー連携）で書かれています。
-命名には LiquidAI の生成モデル **LFM3-Omni-2B**（既定）または **LFM2.5-VL-450M**（軽量）を使い、写真や動画のフレームから短い名前を作ります。Omniで動画を解析するときは音声も使います。PDF・Word・PowerPoint・Excel・音声ファイルにも名前を付けられます。検索には **d1-2B**（既定）または **d1-omni-600M**（軽量）を使います。
+命名には LiquidAI の生成モデル **LFM2.5-VL-450M**（既定・軽量）または **LFM3-Omni-2B**を使い、写真や動画のフレームから短い名前を作ります。Omniで動画を解析するときは音声も使います。PDF・Word・PowerPoint・Excel・音声ファイルにも名前を付けられます。検索には **d1-omni-600M**（既定・軽量）または **d1-2B**を使います。
 
 ## macOS（Apple Silicon・macOS 15以降）
 
@@ -147,3 +147,5 @@ Finder の右クリックに出ない場合は、システム設定 → キー�
 ## ライセンス
 
 Namelia本体は [MIT License](LICENSE) です。同梱ライブラリとモデルは [第三者ライセンス](packaging/THIRD_PARTY_NOTICES.txt) を参照してください。
+
+画像検索の学習データと実験モデルの条件は [DATA_LICENSES.md](DATA_LICENSES.md) に記載しています。
