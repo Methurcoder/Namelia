@@ -19,6 +19,7 @@ use unicode_normalization::UnicodeNormalization;
 mod extra;
 mod appearance;
 mod continuation;
+mod scheduler;
 
 pub(crate) use continuation::{VisualCursor, VisualPlan, VisualSearches};
 use continuation::VisualJudge;
@@ -514,6 +515,7 @@ fn parse_naming_meta(row: &FileRow) -> (Option<String>, Option<String>, String) 
 
 struct IndexedRow {
     id: i64,
+    btime: i64,
     path: PathBuf,
     kind: Kind,
     capture_date: Option<String>,
@@ -564,6 +566,7 @@ impl IndexedRow {
         let match_ocr = ocr.lines().map(match_text).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n");
         Some(Self {
             id: row.id,
+            btime: row.btime,
             path: row.path,
             kind,
             capture_date: row.capture_date,
@@ -579,6 +582,18 @@ impl IndexedRow {
             match_title,
             match_ocr,
         })
+    }
+
+    pub(super) fn sort_timestamp(&self) -> i64 {
+        if self.btime > 0 {
+            return self.btime;
+        }
+        self.capture_date
+            .as_deref()
+            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|dt| dt.and_utc().timestamp())
+            .unwrap_or(0)
     }
 }
 
@@ -878,10 +893,11 @@ fn search_corpus_streaming<F: FnMut(SearchUpdate)>(
         vec![]
     } else if let Some(appearance) = appearance_query {
         let budget = cfg.search_rerank_top.clamp(10, 200);
-        let checks = appearance::candidates(&cands, budget);
-        let hits = appearance.search(cfg, model, &cands, &checks, limit, cancel, &mut emitter);
+        let scheduler = Mutex::new(scheduler::VisualScheduler::new(&cands, budget / 3));
+        scheduler.lock().unwrap().begin_batch(budget);
+        let hits = appearance.search(cfg, model, &cands, &scheduler, budget, limit, cancel, &mut emitter);
         if let Some(plan) = plan.filter(|_| !cancel.load(Ordering::Relaxed)) {
-            *plan = VisualPlan::capture(&cands, &checks, VisualJudge::Appearance(appearance));
+            *plan = VisualPlan::from_scheduler(cands, scheduler.into_inner().unwrap(), VisualJudge::Appearance(appearance));
         }
         hits
     } else if let Some((phrase, _)) = text_target {
@@ -1824,18 +1840,80 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
     let unique_phrase = first.exact > cands.get(1).map_or(0, |c| c.exact);
     let semantic_confident = first.similarity.unwrap_or(0.0) >= 0.83 && separation >= 0.08
         && (!first.visual || first.lex >= 0.75);
-    let checks: Vec<_> = if unique_phrase || semantic_confident {
-        Vec::new()
+    let mut checks: Vec<usize> = Vec::new();
+    let mut visual_scheduler: Option<scheduler::VisualScheduler> = None;
+    let d1_checks = if unique_phrase || semantic_confident {
+        0
     } else if require_visual && cands.iter().any(|cand| cand.visual) {
-        // Unnamed photos can lack any searchable text. Use the configured visual
-        // budget and sample across folders instead of trusting the first five metadata matches.
-        appearance::candidates(&cands, cfg.search_rerank_top.clamp(10, 200))
+        // Unnamed photos can lack any searchable text. Use the configured visual budget with
+        // adaptive folder/time-cluster feedback instead of locking a static batch order up front.
+        let budget = cfg.search_rerank_top.clamp(10, 200);
+        let mut scheduler = scheduler::VisualScheduler::new(&cands, budget / 3);
+        let d1_checks = budget.min(scheduler.remaining());
+        scheduler.begin_batch(d1_checks);
+        visual_scheduler = Some(scheduler);
+        d1_checks
     } else {
-        (0..cands.len().min(5)).collect()
+        checks = (0..cands.len().min(5)).collect();
+        checks.len()
     };
-    let d1_checks = checks.len();
 
-    if d1_checks > 0 {
+    if let Some(sched) = visual_scheduler.take().filter(|_| d1_checks > 0) {
+        let preview_len = cands.len().min(limit.max(d1_checks) + 16);
+        let snap = cands[..preview_len].to_vec();
+        let pre_hits = hybrid_hits_at(snap, limit, hint, visual_accept);
+        emitter.emit(SearchUpdate { hits: pre_hits, stage: format!("AIで候補を確認中… (0/{d1_checks})"), done: 0, total: d1_checks }, true);
+
+        let sched = Mutex::new(sched);
+        let mut checked_results: Vec<(usize, Option<f32>)> = Vec::with_capacity(d1_checks);
+        let workers = (cfg.model.parallel.max(1) as usize).min(d1_checks);
+        let mut done = 0usize;
+        std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cands = &cands;
+            let sched = &sched;
+            for _ in 0..workers {
+                let tx = tx.clone();
+                s.spawn(move || loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Some(idx) = sched.lock().unwrap().next_candidate() else { break };
+                    let score = judge(cfg, d1, &cands[idx], query, cancel).ok().flatten().map(|v| v.clamp(0.0, 1.0));
+                    let is_hit = score.is_some_and(|m| visual_accept.is_none_or(|bar| m >= bar));
+                    sched.lock().unwrap().record_outcome(idx, is_hit);
+                    if tx.send((idx, score)).is_err() {
+                        break;
+                    }
+                });
+            }
+            drop(tx);
+            for (idx, score) in rx {
+                checked_results.push((idx, score));
+                done += 1;
+                if !cancel.load(Ordering::Relaxed) && emitter.is_due() && done < d1_checks {
+                    let mut snap = cands[..preview_len].to_vec();
+                    for &(cidx, model) in &checked_results {
+                        if cidx < preview_len {
+                            apply_d1_score(&mut snap[cidx], model);
+                        } else if model.is_some() {
+                            let mut cand = cands[cidx].clone();
+                            apply_d1_score(&mut cand, model);
+                            snap.push(cand);
+                        }
+                    }
+                    sort_ranked(&mut snap);
+                    let hits = hybrid_hits_at(snap, limit, hint, visual_accept);
+                    emitter.emit(SearchUpdate { hits, stage: format!("AIで候補を確認中… ({done}/{d1_checks})"), done, total: d1_checks }, false);
+                }
+            }
+        });
+        for (idx, model) in checked_results {
+            checks.push(idx);
+            apply_d1_score(&mut cands[idx], model);
+        }
+        visual_scheduler = Some(sched.into_inner().unwrap());
+    } else if d1_checks > 0 {
         let preview_len = cands.len().min(limit.max(d1_checks) + 16);
         let snap = cands[..preview_len].to_vec();
         let pre_hits = hybrid_hits_at(snap, limit, hint, visual_accept);
@@ -1891,7 +1969,13 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
     }
 
     if let Some(plan) = plan {
-        make_plan(plan, &cands, &checks);
+        if let Some(sched) = visual_scheduler {
+            if let Some(accept) = visual_accept.filter(|_| !cancel.load(Ordering::Relaxed)) {
+                *plan = VisualPlan::from_scheduler(cands.clone(), sched, VisualJudge::General { query: query.to_owned(), accept });
+            }
+        } else {
+            make_plan(plan, &cands, &checks);
+        }
     }
     sort_ranked(&mut cands);
     trace_search(backend, indexed, d1_checks, count);

@@ -1,6 +1,6 @@
+use super::scheduler::VisualScheduler;
 use super::{appearance, apply_d1_score, judge, Cand, Hit, SearchUpdate};
 use crate::config::Config;
-use crate::media::Kind;
 use crate::model::ModelManager;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -45,31 +45,37 @@ impl VisualJudge {
 }
 
 pub(crate) struct VisualPlan {
-    candidates: Vec<Cand>,
+    cands: Vec<Cand>,
+    scheduler: Mutex<VisualScheduler>,
     judge: VisualJudge,
 }
 
 impl VisualPlan {
     pub(super) fn capture(cands: &[Cand], checked: &[usize], judge: VisualJudge) -> Option<Self> {
-        let mut used = vec![false; cands.len()];
-        for &index in checked {
-            used[index] = true;
-        }
-        let remaining: Vec<_> = cands.iter().zip(used)
-            .filter(|(cand, used)| !used && cand.entry.kind == Kind::Image && cand.live != Some(false))
-            .map(|(cand, _)| cand.clone())
-            .collect();
-        if remaining.is_empty() {
-            return None;
-        }
-        let order = appearance::ordered_candidates(&remaining, IMAGE_BATCH / 3, remaining.len());
-        let candidates = order.into_iter().map(|i| remaining[i].clone()).collect();
-        Some(Self { candidates, judge })
+        let mut scheduler = VisualScheduler::new_images_only(cands, IMAGE_BATCH / 3);
+        scheduler.mark_checked(checked);
+        Self::from_scheduler(cands.to_vec(), scheduler, judge)
     }
 
-    fn run(&self, cfg: &Config, model: &ModelManager, candidates: &[Cand], cancel: &AtomicBool,
-           mut on_update: impl FnMut(SearchUpdate)) -> Result<Vec<Hit>> {
-        let total = candidates.len();
+    pub(super) fn from_scheduler(cands: Vec<Cand>, scheduler: VisualScheduler, judge: VisualJudge) -> Option<Self> {
+        (scheduler.remaining() > 0).then(|| Self {
+            cands,
+            scheduler: Mutex::new(scheduler),
+            judge,
+        })
+    }
+
+    fn run_next_batch(&self, cfg: &Config, model: &ModelManager, batch_size: usize, cancel: &AtomicBool,
+                      mut on_update: impl FnMut(SearchUpdate)) -> Result<(Vec<Hit>, usize, usize)> {
+        let total = {
+            let mut scheduler = self.scheduler.lock().unwrap();
+            let total = batch_size.min(scheduler.remaining());
+            if total == 0 {
+                return Ok((vec![], scheduler.checked_count(), 0));
+            }
+            scheduler.begin_batch(total);
+            total
+        };
         let mut hits = Vec::new();
         let mut first_error = None;
         let mut update = |done| on_update(SearchUpdate {
@@ -79,17 +85,18 @@ impl VisualPlan {
             total,
         });
         update(0);
-        let next = AtomicUsize::new(0);
         let workers = (cfg.model.parallel.max(1) as usize).min(total);
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
             for _ in 0..workers {
                 let tx = tx.clone();
-                let next = &next;
                 scope.spawn(move || {
                     while !cancel.load(Ordering::Relaxed) {
-                        let Some(cand) = candidates.get(next.fetch_add(1, Ordering::Relaxed)) else { break; };
-                        if tx.send(self.judge.hit(cfg, model, cand.clone(), cancel)).is_err() {
+                        let Some(idx) = self.scheduler.lock().unwrap().next_candidate() else { break; };
+                        let res = self.judge.hit(cfg, model, self.cands[idx].clone(), cancel);
+                        let is_hit = matches!(res, Ok(Some(_)));
+                        self.scheduler.lock().unwrap().record_outcome(idx, is_hit);
+                        if tx.send(res).is_err() {
                             break;
                         }
                     }
@@ -113,7 +120,11 @@ impl VisualPlan {
             return Err(error);
         }
         hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
-        Ok(hits)
+        let (checked, remaining) = {
+            let scheduler = self.scheduler.lock().unwrap();
+            (scheduler.checked_count(), scheduler.remaining())
+        };
+        Ok((hits, checked, remaining))
     }
 }
 
@@ -142,7 +153,8 @@ impl VisualSearches {
         let now = Instant::now();
         let serial = self.serial.fetch_add(1, Ordering::Relaxed);
         let id = format!("{}-{serial}-{:?}", std::process::id(), SystemTime::now());
-        let cursor = VisualCursor { id: id.clone(), offset: 0, remaining: plan.candidates.len() };
+        let remaining = plan.scheduler.lock().unwrap().remaining();
+        let cursor = VisualCursor { id: id.clone(), offset: 0, remaining };
         let mut saved = self.saved.lock().unwrap();
         saved.retain(|entry| now.duration_since(entry.touched) < SEARCH_TTL);
         while saved.len() >= SAVED_SEARCHES {
@@ -166,11 +178,14 @@ impl VisualSearches {
             saved.push_back(entry);
             data
         };
-        let total = plan.candidates.len();
-        anyhow::ensure!(cursor.offset < total, "追加で確認する画像がありません");
-        let end = cursor.offset.saturating_add(IMAGE_BATCH).min(total);
-        let hits = plan.run(&cfg, model, &plan.candidates[cursor.offset..end], cancel, on_update)?;
-        let next = (end < total).then(|| VisualCursor { id: cursor.id, offset: end, remaining: total - end });
+        let remaining = plan.scheduler.lock().unwrap().remaining();
+        anyhow::ensure!(remaining > 0, "追加で確認する画像がありません");
+        let (hits, checked, next_remaining) = plan.run_next_batch(&cfg, model, IMAGE_BATCH, cancel, on_update)?;
+        let next = (next_remaining > 0).then(|| VisualCursor {
+            id: cursor.id,
+            offset: checked,
+            remaining: next_remaining,
+        });
         Ok((hits, next))
     }
 }
@@ -195,14 +210,37 @@ mod tests {
             visual: true,
             live: None,
         }).collect();
-        let checked = appearance::candidates(&cands, IMAGE_BATCH);
-        let checked_ids: std::collections::HashSet<_> = checked.iter().map(|&i| cands[i].entry.id).collect();
-        let plan = VisualPlan::capture(&cands, &checked,
-            VisualJudge::Appearance(appearance::Appearance::from_query("少女").unwrap())).unwrap();
-        let remaining_ids: std::collections::HashSet<_> = plan.candidates.iter().map(|c| c.entry.id).collect();
+        let mut initial = VisualScheduler::new(&cands, IMAGE_BATCH / 3);
+        initial.begin_batch(IMAGE_BATCH);
+        let mut checked_ids = std::collections::HashSet::new();
+        while let Some(idx) = initial.next_candidate() {
+            checked_ids.insert(cands[idx].entry.id);
+            initial.record_outcome(idx, false);
+        }
         assert_eq!(checked_ids.len(), 40);
+
+        let plan = VisualPlan::from_scheduler(
+            cands.clone(),
+            initial,
+            VisualJudge::Appearance(appearance::Appearance::from_query("少女").unwrap()),
+        ).unwrap();
+        let mut batch_sizes = Vec::new();
+        let mut remaining_ids = std::collections::HashSet::new();
+        loop {
+            let mut sched = plan.scheduler.lock().unwrap();
+            let batch = IMAGE_BATCH.min(sched.remaining());
+            if batch == 0 { break; }
+            sched.begin_batch(batch);
+            let mut count = 0;
+            while let Some(idx) = sched.next_candidate() {
+                assert!(remaining_ids.insert(cands[idx].entry.id));
+                sched.record_outcome(idx, false);
+                count += 1;
+            }
+            batch_sizes.push(count);
+        }
         assert_eq!(remaining_ids.len(), 45);
         assert!(remaining_ids.is_disjoint(&checked_ids));
-        assert_eq!(plan.candidates.chunks(IMAGE_BATCH).map(<[_]>::len).collect::<Vec<_>>(), [40, 5]);
+        assert_eq!(batch_sizes, vec![40, 5]);
     }
 }

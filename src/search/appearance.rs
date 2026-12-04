@@ -1,12 +1,12 @@
-use super::{visual_kind, visual_subject, Cand, Hit, ProgressEmitter, SearchUpdate};
+use super::scheduler::VisualScheduler;
+use super::{visual_subject, Cand, Hit, ProgressEmitter, SearchUpdate};
 use crate::config::Config;
 use crate::media;
 use crate::model::{request, ModelManager, Q};
 use crate::namer;
 use anyhow::Result;
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 const ACCEPT: f32 = 0.88;
 
@@ -77,16 +77,16 @@ impl Appearance {
         cfg: &Config,
         model: &ModelManager,
         cands: &[Cand],
-        candidates: &[usize],
+        scheduler: &Mutex<VisualScheduler>,
+        budget: usize,
         limit: usize,
         cancel: &AtomicBool,
         emitter: &mut ProgressEmitter<F>,
     ) -> Vec<Hit> {
-        let total = candidates.len();
+        let total = budget.min(scheduler.lock().unwrap().remaining());
         if total == 0 || cancel.load(Ordering::Relaxed) { return vec![]; }
         super::trace_search("appearance", 0, total, cands.len());
         update(emitter, &[], 0, total, true);
-        let next = AtomicUsize::new(0);
         let workers = (cfg.model.parallel.max(1) as usize).min(total);
         let mut hits = Vec::new();
 
@@ -94,11 +94,11 @@ impl Appearance {
             let (tx, rx) = std::sync::mpsc::channel();
             for _ in 0..workers {
                 let tx = tx.clone();
-                let next = &next;
                 scope.spawn(move || loop {
                     if cancel.load(Ordering::Relaxed) { break; }
-                    let Some(&idx) = candidates.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                    let Some(idx) = scheduler.lock().unwrap().next_candidate() else { break };
                     let hit = self.hit(cfg, model, cands[idx].clone(), cancel).ok().flatten();
+                    scheduler.lock().unwrap().record_outcome(idx, hit.is_some());
                     if tx.send(hit).is_err() { break; }
                 });
             }
@@ -128,11 +128,16 @@ fn update<F: FnMut(SearchUpdate)>(emitter: &mut ProgressEmitter<F>, hits: &[Hit]
     }, force);
 }
 
+#[cfg(test)]
 pub(super) fn candidates(cands: &[Cand], budget: usize) -> Vec<usize> {
     ordered_candidates(cands, budget / 3, budget)
 }
 
+#[cfg(test)]
 pub(super) fn ordered_candidates(cands: &[Cand], preferred: usize, budget: usize) -> Vec<usize> {
+    use super::visual_kind;
+    use std::collections::HashMap;
+    use std::path::Path;
     let mut selected = Vec::new();
     let mut used = vec![false; cands.len()];
     for (idx, cand) in cands.iter().enumerate() {
@@ -181,6 +186,7 @@ pub(super) fn ordered_candidates(cands: &[Cand], preferred: usize, budget: usize
 mod tests {
     use super::*;
     use crate::search::tests::image_row;
+    use std::path::Path;
     use std::sync::Arc;
 
     #[test]

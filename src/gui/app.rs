@@ -432,7 +432,7 @@ mod thumb_tests {
             let requested = receiver.try_recv().unwrap();
             thumbs.done.lock().unwrap().push((requested, Some((240, 240, vec![255; 240 * 240 * 4]))));
             thumbs.poll(&ctx);
-            drop(ctx.tex_manager().write().take_delta());
+            ctx.tex_manager().write().take_delta().clear();
             assert!(thumbs.texture_bytes <= THUMB_TEXTURE_BUDGET);
             assert!(thumbs.get(Path::new("thumbnail-0")).is_some());
         }
