@@ -3,6 +3,10 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 const SESSION_GAP_SECS: i64 = 6 * 3600;
+/// Looks per folder in the old sampling's first round (middle, oldest, newest).
+const BREADTH_LOOKS: usize = 3;
+/// When at most this many of those looks are left, they come before following a lone hit.
+const BREADTH_FIRST_CHECKS: usize = 40;
 const PROBE_DISTRIBUTION: &[(usize, usize)] = &[
     (1, 2),
     (0, 1),
@@ -79,6 +83,26 @@ fn balanced_positions(len: usize) -> Vec<usize> {
         if !seen[pos] {
             order.push(pos);
         }
+    }
+    order
+}
+
+/// Look order inside one time cluster. Shots of one subject come in runs, and a run covers the
+/// middle of a session far more often than its first or last shot, so keep halving the gaps between
+/// looks and reach the ends last. A run that d1 missed once is then met again on the next look,
+/// not after the whole cluster. (Which session to open first still follows the old sampling.)
+fn session_positions(len: usize) -> Vec<usize> {
+    let mut order = Vec::with_capacity(len);
+    // Gaps between looks, as open intervals; -1 and `len` stand for the session's edges.
+    let mut gaps = VecDeque::from([(-1isize, len as isize)]);
+    while let Some((a, b)) = gaps.pop_front() {
+        if b - a < 2 {
+            continue;
+        }
+        let mid = a + (b - a) / 2;
+        order.push(mid as usize);
+        gaps.push_back((a, mid));
+        gaps.push_back((mid, b));
     }
     order
 }
@@ -176,7 +200,7 @@ impl VisualScheduler {
                         pos,
                     });
                 }
-                let probe_order: Vec<usize> = balanced_positions(items.len())
+                let probe_order: Vec<usize> = session_positions(items.len())
                     .into_iter()
                     .filter(|&pos| !in_preferred[items[pos]])
                     .collect();
@@ -293,10 +317,17 @@ impl VisualScheduler {
             }
         }
 
+        let breadth_first = self.total_hits > 0 && self.breadth_first();
         let want_exploit = self.total_hits > 0
+            && !breadth_first
             && self.exploit_taken * 100 < self.target_exploit_pct() * self.non_pref_taken;
 
-        let picked = if want_exploit {
+        let picked = if breadth_first {
+            self.pick_neighbor_test()
+                .map(|idx| (idx, true))
+                .or_else(|| self.pick_explore_candidate().map(|idx| (idx, false)))
+                .or_else(|| self.pick_exploit_candidate().map(|idx| (idx, true)))
+        } else if want_exploit {
             self.pick_exploit_candidate()
                 .map(|idx| (idx, true))
                 .or_else(|| self.pick_explore_candidate().map(|idx| (idx, false)))
@@ -316,6 +347,30 @@ impl VisualScheduler {
         } else {
             None
         }
+    }
+
+    /// The old sampling first looks at every folder's middle, oldest and newest image. When only a
+    /// few of those looks are left (few or small folders), finishing them is cheap, so until some
+    /// time cluster has a second hit, a lone hit (often a d1 false positive) gets only its neighbour
+    /// test and then waits for that round.
+    fn breadth_first(&self) -> bool {
+        let owed: usize = self
+            .folders
+            .iter()
+            .filter(|f| f.remaining > 0)
+            .map(|f| BREADTH_LOOKS.saturating_sub(f.allocated).min(f.remaining))
+            .sum();
+        owed > 0 && owed <= BREADTH_FIRST_CHECKS && !self.clusters.iter().any(|c| c.hits >= 2)
+    }
+
+    /// The two images next to a lone hit: a second hit there confirms it, two misses send the
+    /// checks back to the unfinished round.
+    fn pick_neighbor_test(&mut self) -> Option<usize> {
+        let cid = self
+            .clusters
+            .iter()
+            .position(|c| c.hits == 1 && c.consec_misses < 2 && !c.neighbor_queue.is_empty())?;
+        self.pop_from_cluster(cid, true)
     }
 
     fn pick_explore_candidate(&mut self) -> Option<usize> {
@@ -485,6 +540,17 @@ mod tests {
             model: None,
             visual: true,
             live: Some(true),
+        }
+    }
+
+    #[test]
+    fn session_looks_halve_gaps_and_reach_the_ends_last() {
+        assert_eq!(session_positions(10), vec![4, 1, 7, 0, 2, 5, 8, 3, 6, 9]);
+        for len in [0, 1, 2, 7, 20, 333] {
+            let mut order = session_positions(len);
+            assert_eq!(order[..len.min(1)], [(len.max(1) - 1) / 2][..len.min(1)]);
+            order.sort_unstable();
+            assert_eq!(order, (0..len).collect::<Vec<_>>(), "every position once for len {len}");
         }
     }
 
@@ -675,7 +741,8 @@ mod tests {
         }
     }
 
-    fn run_static_pipeline(cands: &[Cand], is_hit: &[bool], total_hits: usize) -> EvalMetrics {
+    /// The order the old fixed sampling (`ordered_candidates`) checks images in, batch by batch.
+    fn static_order(cands: &[Cand]) -> Vec<usize> {
         const BATCH: usize = 40;
         let first = appearance::ordered_candidates(cands, BATCH / 3, BATCH.min(cands.len()));
         let mut used = vec![false; cands.len()];
@@ -687,10 +754,11 @@ mod tests {
         let rem_order = appearance::ordered_candidates(&rem_cands, BATCH / 3, rem_cands.len());
         let mut full_order = first;
         full_order.extend(rem_order.into_iter().map(|i| rem_indices[i]));
-        score_order(&full_order, is_hit, total_hits)
+        full_order
     }
 
-    fn run_adaptive_pipeline(cands: &[Cand], is_hit: &[bool], total_hits: usize) -> EvalMetrics {
+    /// The order the scheduler checks images in when d1 answers `observed_hit`.
+    fn adaptive_order(cands: &[Cand], observed_hit: &[bool]) -> Vec<usize> {
         const BATCH: usize = 40;
         let mut sched = VisualScheduler::new(cands, BATCH / 3);
         let mut order = Vec::with_capacity(cands.len());
@@ -699,11 +767,28 @@ mod tests {
             sched.begin_batch(b);
             while let Some(idx) = sched.next_candidate() {
                 order.push(idx);
-                sched.record_outcome(idx, is_hit[idx]);
+                sched.record_outcome(idx, observed_hit[idx]);
             }
         }
         assert_eq!(order.len(), cands.len());
-        score_order(&order, is_hit, total_hits)
+        order
+    }
+
+    fn run_static_pipeline(cands: &[Cand], is_hit: &[bool], total_hits: usize) -> EvalMetrics {
+        score_order(&static_order(cands), is_hit, total_hits)
+    }
+
+    fn run_adaptive_pipeline(cands: &[Cand], is_hit: &[bool], total_hits: usize) -> EvalMetrics {
+        score_order(&adaptive_order(cands, is_hit), is_hit, total_hits)
+    }
+
+    fn p90(values: &[f64]) -> f64 {
+        let mut sorted = values.to_vec();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((sorted.len() * 90).saturating_add(99) / 100)
+            .saturating_sub(1)
+            .min(sorted.len() - 1);
+        sorted[idx]
     }
 
     fn make_dataset(folders: &[(usize, usize, usize)]) -> (Vec<Cand>, Vec<Vec<Vec<usize>>>) {
@@ -886,10 +971,175 @@ mod tests {
         assert!(results[1].1.r50 < results[1].0.r50 * 0.5, "single-folder screenshot R@50% should drop by >50%");
         assert!(results[2].1.r50 < results[2].0.r50 * 0.6, "single-folder split R@50% should drop significantly");
         assert!(results[3].1.r50 < results[3].0.r50 * 0.5, "hidden small folder R@50% should drop by >50%");
+        // Any order that checks every image once averages (n+1)/2 = 400.5 over evenly placed
+        // needles; over 15 seeds the sample mean wanders by about ±60 (one sd), so this only
+        // catches an order that skips or repeats images.
         assert!(
-            results[4].1.ttfh <= 460.0,
+            results[4].1.ttfh <= 550.0,
             "isolated needle TTFH should stay near uniform expectation (~400.5): new={}",
             results[4].1.ttfh
         );
+    }
+
+    /// d1 is wrong in both directions: it calls some unrelated images hits (FP) and misses some real
+    /// ones (FN). The scheduler only sees d1's answers; the score counts the real hits d1 recognised,
+    /// since those are the only ones a user can see. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn stress_test_noisy_d1_and_p90() {
+        const SEEDS: usize = 200;
+        // label, false-positive %, false-negative %
+        const CONDITIONS: &[(&str, usize, usize)] =
+            &[("clean", 0, 0), ("FP10", 10, 0), ("FN30", 0, 30), ("FP5+FN30", 5, 30)];
+        // Inside the trap session of scenario 7, d1 calls this share of images a hit whenever FP is on.
+        const TRAP_FP: usize = 40;
+
+        fn mark(hit: &mut [bool], session: &[usize], start: usize, len: usize) {
+            for &idx in &session[start..start + len] {
+                hit[idx] = true;
+            }
+        }
+        fn two_folders(rng: &mut Rng, n: usize) -> (usize, usize) {
+            let a = rng.gen_range(n);
+            let b = rng.gen_range(n - 1);
+            (a, if b >= a { b + 1 } else { b })
+        }
+
+        // candidates, real hits, trap session
+        type Scenario = (Vec<Cand>, Vec<bool>, Vec<bool>);
+        type ScenarioFn = fn(&mut Rng) -> Scenario;
+        let scenarios: &[(&str, ScenarioFn)] = &[
+            ("1. 旅行フォルダ集中 (10x100=1000, 12 burst)", |rng| {
+                let (cands, layout) = make_dataset(&[(5, 20, 2); 10]);
+                let mut hit = vec![false; cands.len()];
+                let (f, s) = (rng.gen_range(10), rng.gen_range(5));
+                mark(&mut hit, &layout[f][s], rng.gen_range(9), 12);
+                let trap = vec![false; cands.len()];
+                (cands, hit, trap)
+            }),
+            ("2. 単一フォルダ・スクショ (1x800 / 40 days, 10 burst)", |rng| {
+                let (cands, layout) = make_dataset(&[(40, 20, 1)]);
+                let mut hit = vec![false; cands.len()];
+                let s = rng.gen_range(40);
+                mark(&mut hit, &layout[0][s], rng.gen_range(11), 10);
+                let trap = vec![false; cands.len()];
+                (cands, hit, trap)
+            }),
+            ("3. 単一フォルダ・2時間帯分散 (1x600 / 30 days, 6+6)", |rng| {
+                let (cands, layout) = make_dataset(&[(30, 20, 1)]);
+                let mut hit = vec![false; cands.len()];
+                for s in [rng.gen_range(10), 15 + rng.gen_range(15)] {
+                    mark(&mut hit, &layout[0][s], rng.gen_range(15), 6);
+                }
+                let trap = vec![false; cands.len()];
+                (cands, hit, trap)
+            }),
+            ("4. 小フォルダに隠れた当たり (1x900 + 10x10, 5 burst)", |rng| {
+                let mut spec = vec![(45, 20, 1)];
+                spec.extend([(1, 10, 1); 10]);
+                let (cands, layout) = make_dataset(&spec);
+                let mut hit = vec![false; cands.len()];
+                let f = 1 + rng.gen_range(10);
+                mark(&mut hit, &layout[f][0], rng.gen_range(6), 5);
+                let trap = vec![false; cands.len()];
+                (cands, hit, trap)
+            }),
+            ("5. 孤立した1枚だけ (10x80=800, 1 hit)", |rng| {
+                let (cands, layout) = make_dataset(&[(4, 20, 2); 10]);
+                let mut hit = vec![false; cands.len()];
+                let (f, s) = (rng.gen_range(10), rng.gen_range(4));
+                mark(&mut hit, &layout[f][s], rng.gen_range(20), 1);
+                let trap = vec![false; cands.len()];
+                (cands, hit, trap)
+            }),
+            ("6. 2フォルダ分散 (10x80=800, 3 in fA + 5 in fB)", |rng| {
+                let (cands, layout) = make_dataset(&[(4, 20, 2); 10]);
+                let mut hit = vec![false; cands.len()];
+                let (fa, fb) = two_folders(rng, 10);
+                let (sa, sb) = (rng.gen_range(4), rng.gen_range(4));
+                mark(&mut hit, &layout[fa][sa], rng.gen_range(18), 3);
+                mark(&mut hit, &layout[fb][sb], rng.gen_range(16), 5);
+                let trap = vec![false; cands.len()];
+                (cands, hit, trap)
+            }),
+            ("7. 相関罠クラスタ (10x100=1000, 10 burst in fA, 40% FP session in fB)", |rng| {
+                let (cands, layout) = make_dataset(&[(5, 20, 2); 10]);
+                let mut hit = vec![false; cands.len()];
+                let (fa, fb) = two_folders(rng, 10);
+                let (sa, sb) = (rng.gen_range(5), rng.gen_range(5));
+                mark(&mut hit, &layout[fa][sa], rng.gen_range(11), 10);
+                let mut trap = vec![false; cands.len()];
+                mark(&mut trap, &layout[fb][sb], 0, 20);
+                (cands, hit, trap)
+            }),
+        ];
+
+        #[derive(Default)]
+        struct Series {
+            ttfh: Vec<f64>,
+            r50: Vec<f64>,
+            r80: Vec<f64>,
+            hit40: Vec<f64>,
+        }
+        impl Series {
+            fn push(&mut self, m: &EvalMetrics) {
+                self.ttfh.push(m.ttfh);
+                self.r50.push(m.r50);
+                self.r80.push(m.r80);
+                self.hit40.push(m.hit40);
+            }
+        }
+        fn mean(v: &[f64]) -> f64 {
+            v.iter().sum::<f64>() / v.len().max(1) as f64
+        }
+        fn pair(old: &[f64], new: &[f64]) -> String {
+            format!("{:5.1}→{:5.1} (p90 {:3.0}→{:3.0})", mean(old), mean(new), p90(old), p90(new))
+        }
+
+        println!("\n=== Noisy d1: OLD→NEW, mean (p90), {SEEDS} seeds, batch=40 ===");
+        for (si, (name, build)) in scenarios.iter().enumerate() {
+            let mut rng = Rng(0xA5A5_5A5A_1234_5678u64.wrapping_add((si as u64 + 1) * 7919));
+            let mut old: Vec<Series> = CONDITIONS.iter().map(|_| Series::default()).collect();
+            let mut new: Vec<Series> = CONDITIONS.iter().map(|_| Series::default()).collect();
+            for _ in 0..SEEDS {
+                let (cands, truth, trap) = build(&mut rng);
+                let old_order = static_order(&cands);
+                // One roll per image, shared by every condition, so conditions differ only in thresholds.
+                let rolls: Vec<(usize, usize)> =
+                    (0..cands.len()).map(|_| (rng.gen_range(100), rng.gen_range(100))).collect();
+                for (ci, &(_, fp, fneg)) in CONDITIONS.iter().enumerate() {
+                    let observed: Vec<bool> = (0..cands.len())
+                        .map(|i| {
+                            let (r_fp, r_fn) = rolls[i];
+                            if truth[i] {
+                                r_fn >= fneg
+                            } else {
+                                r_fp < if trap[i] && fp > 0 { TRAP_FP } else { fp }
+                            }
+                        })
+                        .collect();
+                    let visible: Vec<bool> = truth.iter().zip(&observed).map(|(&t, &o)| t && o).collect();
+                    let n = visible.iter().filter(|&&v| v).count();
+                    if n == 0 {
+                        continue;
+                    }
+                    old[ci].push(&score_order(&old_order, &visible, n));
+                    new[ci].push(&score_order(&adaptive_order(&cands, &observed), &visible, n));
+                }
+            }
+            println!("\n[{name}]");
+            for (ci, &(label, _, _)) in CONDITIONS.iter().enumerate() {
+                let (o, n) = (&old[ci], &new[ci]);
+                println!(
+                    "  {label:<9} TTFH {} | R50 {} | R80 {} | H@40 {:4.2}→{:4.2} (n={})",
+                    pair(&o.ttfh, &n.ttfh),
+                    pair(&o.r50, &n.r50),
+                    pair(&o.r80, &n.r80),
+                    mean(&o.hit40),
+                    mean(&n.hit40),
+                    n.ttfh.len()
+                );
+            }
+        }
     }
 }
