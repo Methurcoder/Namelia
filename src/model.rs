@@ -6,7 +6,7 @@ use serde_json::{json, Map, Value};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -102,12 +102,15 @@ pub struct ModelManager {
     server: Mutex<ServerState>,
     // Serialize startups while leaving the child handle available for cancellation.
     startup: Mutex<()>,
-    last_used: Mutex<Instant>,
+    // Shared with the background adapter merge, which waits for searches to pause.
+    last_used: Arc<Mutex<Instant>>,
     agent: ureq::Agent,
     purpose: Purpose,
-    active: AtomicUsize,
+    active: Arc<AtomicUsize>,
     loaded: AtomicBool,
     loading: AtomicBool,
+    // Setup (model, adapter, engine) whose adapter merge was already looked at.
+    merge_checked: Mutex<Option<String>>,
 }
 
 struct ResetLoading<'a>(&'a AtomicBool);
@@ -204,72 +207,134 @@ fn hf_cached_model(cache: &Path, spec: &ModelSpec) -> Option<(PathBuf, PathBuf)>
 /// The bundled search adapter merged into the d1 weights, made once with the engine's own tools
 /// (llama-export-lora, then llama-quantize back to the base quant). Applying the rank-16 adapter costs
 /// extra matrix products on every question, about a quarter of a warm visual check on Apple GPUs; the
-/// merged weights answer within ~0.01 of it. Returns the merged weights and the projector to pass with
-/// them. None (load the adapter with --lora) until the base model is downloaded, for a local model of
-/// another quant, or when the tools are not next to the server (official engine builds, a GPU build the
-/// user picked on Windows).
-fn merged_decision_model(server: &Path, spec: &ModelSpec, adapter: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
-    use sha2::Digest;
-    let (_, quant) = spec.hf.split_once(':')?;
-    let (base, projector) = match &spec.gguf {
-        Some(gguf) => {
-            let name = gguf.file_name()?.to_string_lossy().to_ascii_lowercase();
-            if !name.ends_with(&format!("-{}.gguf", quant.to_ascii_lowercase())) {
-                return None;
+/// merged weights answer within ~0.01 of it. The merge runs in the background (`merge_when_idle`):
+/// it takes seconds on a Mac and longer on a CPU-only PC, and no search should wait for it.
+struct MergePlan {
+    base: PathBuf,
+    projector: Option<PathBuf>,
+    adapter: PathBuf,
+    export: PathBuf,
+    quantize: PathBuf,
+    quant: String,
+    dir: PathBuf,
+    tag: String,
+    out: PathBuf,
+}
+
+/// One adapter merge at a time in this process.
+static MERGING: AtomicBool = AtomicBool::new(false);
+/// Searches pause this long before the background merge starts (a query typed after the search model
+/// was warmed up usually comes sooner).
+const MERGE_AFTER_IDLE: Duration = Duration::from_secs(15);
+
+impl MergePlan {
+    /// None (keep loading the adapter with --lora) until the base model is downloaded, for a local
+    /// model of another quant, or when the tools are not next to the server (official engine builds,
+    /// a GPU build the user picked on Windows).
+    fn new(server: &Path, spec: &ModelSpec, adapter: &Path) -> Option<Self> {
+        use sha2::Digest;
+        let (_, quant) = spec.hf.split_once(':')?;
+        let (base, projector) = match &spec.gguf {
+            Some(gguf) => {
+                let name = gguf.file_name()?.to_string_lossy().to_ascii_lowercase();
+                if !name.ends_with(&format!("-{}.gguf", quant.to_ascii_lowercase())) {
+                    return None;
+                }
+                (gguf.clone(), spec.mmproj.clone())
             }
-            (gguf.clone(), spec.mmproj.clone())
+            None => {
+                let (base, projector) = hf_cached_model(&hf_cache_dir()?, spec)?;
+                (base, Some(projector))
+            }
+        };
+        let tool = |name: &str| server.with_file_name(if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() });
+        let (export, quantize) = (tool("llama-export-lora"), tool("llama-quantize"));
+        if !export.is_file() || !quantize.is_file() {
+            return None;
         }
-        None => {
-            let (base, projector) = hf_cached_model(&hf_cache_dir()?, spec)?;
-            (base, Some(projector))
-        }
-    };
-    let tool = |name: &str| server.with_file_name(if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() });
-    let (export, quantize) = (tool("llama-export-lora"), tool("llama-quantize"));
-    if !export.is_file() || !quantize.is_file() {
-        return None;
+        // Named by content, so a new adapter or a new base download makes a new file. Hub files are links to
+        // blobs named by their own hash (on Windows without link rights, plain files: then name and size).
+        let mut hash = sha2::Sha256::new();
+        hash.update(std::fs::read(adapter).ok()?);
+        hash.update(std::fs::canonicalize(&base).ok()?.file_name()?.to_string_lossy().as_bytes());
+        hash.update(std::fs::metadata(&base).ok()?.len().to_le_bytes());
+        let tag: String = hash.finalize()[..6].iter().map(|b| format!("{b:02x}")).collect();
+        let dir = support_dir().join("models");
+        let out = dir.join(format!("d1-search-merged-{tag}-{quant}.gguf"));
+        Some(Self { base, projector, adapter: adapter.to_owned(), export, quantize, quant: quant.to_owned(), dir, tag, out })
     }
-    // Named by content, so a new adapter or a new base download makes a new file. Hub files are links to
-    // blobs named by their own hash (on Windows without link rights, plain files: then name and size).
-    let mut hash = sha2::Sha256::new();
-    hash.update(std::fs::read(adapter).ok()?);
-    hash.update(std::fs::canonicalize(&base).ok()?.file_name()?.to_string_lossy().as_bytes());
-    hash.update(std::fs::metadata(&base).ok()?.len().to_le_bytes());
-    let tag: String = hash.finalize()[..6].iter().map(|b| format!("{b:02x}")).collect();
-    let dir = support_dir().join("models");
-    let out = dir.join(format!("d1-search-merged-{tag}-{quant}.gguf"));
-    // Merges of an earlier adapter or base are no longer used. Windows keeps a file a running server still
-    // has open, so this runs on every start, not only after a new merge.
-    let remove_old = || {
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+
+    /// The merged weights and the projector to pass with them, once made.
+    fn ready(&self) -> Option<(PathBuf, Option<PathBuf>)> {
+        if !self.out.is_file() {
+            return None;
+        }
+        self.remove_old();
+        Some((self.out.clone(), self.projector.clone()))
+    }
+
+    /// Merges of an earlier adapter or base are no longer used. Windows keeps a file a running server
+    /// still has open, so this runs on every start, not only after a new merge.
+    fn remove_old(&self) {
+        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("d1-search-merged-") && entry.path() != out {
+            if name.starts_with("d1-search-merged-") && entry.path() != self.out {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-    };
-    if out.is_file() {
-        remove_old();
-        return Some((out, projector));
     }
-    std::fs::create_dir_all(&dir).ok()?;
-    let pid = std::process::id();
-    let f16 = dir.join(format!(".d1-search-merged-{tag}-{pid}-f16.part"));
-    let part = dir.join(format!(".d1-search-merged-{tag}-{pid}.part"));
-    let run = |cmd: &mut std::process::Command| {
-        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
-    };
-    let made = run(crate::platform::command(&export).arg("-m").arg(&base).arg("--lora").arg(adapter).arg("-o").arg(&f16))
-        && run(crate::platform::command(&quantize).arg(&f16).arg(&part).arg(quant))
-        && std::fs::rename(&part, &out).is_ok();
-    let _ = std::fs::remove_file(&f16);
-    let _ = std::fs::remove_file(&part);
-    if !made {
-        eprintln!("Could not merge the search adapter into {}; loading it separately", base.display());
-        return None;
+
+    /// Make the merged file at low priority on half the cores, so a search that starts meanwhile keeps
+    /// the rest. Written under a temporary name and renamed when complete.
+    fn make(&self) -> bool {
+        if std::fs::create_dir_all(&self.dir).is_err() {
+            return false;
+        }
+        let threads = (std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).max(1).to_string();
+        let (tag, pid) = (&self.tag, std::process::id());
+        let f16 = self.dir.join(format!(".d1-search-merged-{tag}-{pid}-f16.part"));
+        let part = self.dir.join(format!(".d1-search-merged-{tag}-{pid}.part"));
+        let run = |cmd: &mut std::process::Command| {
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+        };
+        let made = run(background_command(&self.export).arg("-m").arg(&self.base).arg("--lora").arg(&self.adapter)
+                .arg("-o").arg(&f16).args(["-t", &threads]))
+            && run(background_command(&self.quantize).arg(&f16).arg(&part).arg(&self.quant).arg(&threads))
+            && std::fs::rename(&part, &self.out).is_ok();
+        let _ = std::fs::remove_file(&f16);
+        let _ = std::fs::remove_file(&part);
+        if !made {
+            eprintln!("Could not merge the search adapter into {}; loading it separately", self.base.display());
+            return false;
+        }
+        self.remove_old();
+        true
     }
-    remove_old();
-    Some((out, projector))
+}
+
+/// A helper process that yields the CPU to searches and to the rest of the system.
+fn background_command(program: &Path) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = crate::platform::command(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setpriority is async-signal-safe and only touches the child.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                Ok(())
+            });
+        }
+    }
+    cmd
 }
 
 /// The llama-server binary: an explicit path, one bundled next to the app (Windows zip:
@@ -325,12 +390,13 @@ impl ModelManager {
     fn with_purpose(purpose: Purpose) -> Self {
         Self {
             purpose,
-            active: AtomicUsize::new(0),
+            active: Arc::new(AtomicUsize::new(0)),
             loaded: AtomicBool::new(false),
             loading: AtomicBool::new(false),
+            merge_checked: Mutex::new(None),
             server: Mutex::new(ServerState::default()),
             startup: Mutex::new(()),
-            last_used: Mutex::new(Instant::now()),
+            last_used: Arc::new(Mutex::new(Instant::now())),
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(5))
                 .timeout(Duration::from_secs(300))
@@ -391,12 +457,13 @@ impl ModelManager {
             bail!("Install Microsoft Visual C++ Redistributable (x64) to use the bundled llama-server: {}",
                 crate::platform::VC_RUNTIME_DOWNLOAD);
         }
-        // Search with the bundled adapter starts from the adapter merged into the d1 weights when that
-        // file can be made; otherwise the adapter is loaded with --lora.
-        let merged = match (self.purpose, &adapter, spec) {
-            (Purpose::Decisions, Some(adapter), Some(spec)) => merged_decision_model(&server_path, spec, adapter),
+        // Search with the bundled adapter starts from the adapter merged into the d1 weights once that
+        // file is made (in the background, after this server is up); until then --lora loads it.
+        let plan = match (self.purpose, &adapter, spec) {
+            (Purpose::Decisions, Some(adapter), Some(spec)) => MergePlan::new(&server_path, spec, adapter),
             _ => None,
         };
+        let merged = plan.as_ref().and_then(MergePlan::ready);
         let mut cmd = crate::platform::command(&server_path);
         cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()]);
         if let Some((model, projector)) = &merged {
@@ -526,7 +593,60 @@ impl ModelManager {
         }
         self.loaded.store(true, Ordering::Relaxed);
         *self.last_used.lock().unwrap() = Instant::now();
+        drop(state);
+        if merged.is_none() {
+            // A first start also downloaded the base model, so the merge can be planned only now.
+            let plan = plan.or_else(|| match (self.purpose, &adapter, spec) {
+                (Purpose::Decisions, Some(adapter), Some(spec)) => MergePlan::new(&server_path, spec, adapter),
+                _ => None,
+            });
+            if let Some(plan) = plan {
+                self.merge_when_idle(plan);
+            }
+        }
         Ok(port)
+    }
+
+    /// Merge the search adapter in a background thread once searches pause; the next server start
+    /// uses the merged weights. A search never waits for the merge.
+    fn merge_when_idle(&self, plan: MergePlan) {
+        if MERGING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (active, last_used) = (self.active.clone(), self.last_used.clone());
+        std::thread::spawn(move || {
+            while active.load(Ordering::SeqCst) != 0 || last_used.lock().unwrap().elapsed() < MERGE_AFTER_IDLE {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            if plan.ready().is_none() {
+                plan.make();
+            }
+            MERGING.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Start merging the search adapter when its base model is already downloaded (an update from an
+    /// earlier version, a model switch), so even the first search can use the merged weights. Looked at
+    /// once per setup; a first download is handled after the server that made it starts.
+    pub fn prepare_search_adapter(&self, cfg: &Config) {
+        if self.purpose != Purpose::Decisions {
+            return;
+        }
+        let Some(adapter) = cfg.decision_adapter() else { return };
+        let (spec, server) = (cfg.active_model(), llama_server_path(cfg));
+        let key = format!("{spec:?}|{adapter:?}|{server:?}");
+        {
+            let mut checked = self.merge_checked.lock().unwrap();
+            if checked.as_deref() == Some(key.as_str()) {
+                return;
+            }
+            *checked = Some(key);
+        }
+        if let Some(plan) = MergePlan::new(&server, spec, &adapter) {
+            if plan.ready().is_none() {
+                self.merge_when_idle(plan);
+            }
+        }
     }
 
     fn check_generation(state: &ServerState, generation: u64) -> Result<()> {
@@ -686,7 +806,7 @@ mod tests {
         std::fs::write(&server, b"").unwrap();
         let adapter = dir.path().join("adapter.gguf");
         std::fs::write(&adapter, b"a").unwrap();
-        assert_eq!(merged_decision_model(&server, &d1_spec(), &adapter), None);
+        assert!(MergePlan::new(&server, &d1_spec(), &adapter).is_none());
         // A local model of another quant keeps the adapter separate even with the tools present.
         for tool in ["llama-export-lora", "llama-quantize"] {
             std::fs::write(dir.path().join(tool), b"").unwrap();
@@ -694,7 +814,50 @@ mod tests {
         let mut custom = d1_spec();
         custom.gguf = Some(dir.path().join("my-d1-finetune-F16.gguf"));
         std::fs::write(custom.gguf.as_ref().unwrap(), b"w").unwrap();
-        assert_eq!(merged_decision_model(&server, &custom, &adapter), None);
+        assert!(MergePlan::new(&server, &custom, &adapter).is_none());
+    }
+
+    /// With the engine's real tools (NAMELIA_TEST_LLAMA_DIR, e.g. Namelia.app/Contents/MacOS/llama) and
+    /// d1-omni-600M in the hub cache: the low-priority merge runs and yields weights of the base quant.
+    #[test]
+    #[ignore]
+    fn merge_plan_makes_the_merge_with_the_engine_tools() {
+        let tools = PathBuf::from(std::env::var_os("NAMELIA_TEST_LLAMA_DIR").expect("set NAMELIA_TEST_LLAMA_DIR"));
+        let server = tools.join(format!("llama-server{}", std::env::consts::EXE_SUFFIX));
+        let adapter = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packaging/models/namelia-d1-ja-visual-lora.gguf");
+        let plan = MergePlan::new(&server, &d1_spec(), &adapter).expect("tools and cached base");
+        let _ = std::fs::remove_file(&plan.out);
+        let started = Instant::now();
+        assert!(plan.make(), "merge failed");
+        let size = std::fs::metadata(&plan.out).unwrap().len();
+        eprintln!("merged {} MB in {:.1} s", size / 1_000_000, started.elapsed().as_secs_f64());
+        assert!(size > 300_000_000 && size < 500_000_000, "Q8_0 weights, not F16: {size}");
+        assert!(plan.ready().is_some());
+    }
+
+    #[test]
+    fn merge_plan_names_the_merge_by_content_and_drops_old_merges() {
+        let dir = tempfile::tempdir().unwrap();
+        for tool in ["llama-server", "llama-export-lora", "llama-quantize"] {
+            std::fs::write(dir.path().join(format!("{tool}{}", std::env::consts::EXE_SUFFIX)), b"").unwrap();
+        }
+        let server = dir.path().join(format!("llama-server{}", std::env::consts::EXE_SUFFIX));
+        let adapter = dir.path().join("adapter.gguf");
+        std::fs::write(&adapter, b"a").unwrap();
+        let mut spec = d1_spec();
+        spec.gguf = Some(dir.path().join("d1-omni-600M-Q8_0.gguf"));
+        std::fs::write(spec.gguf.as_ref().unwrap(), b"w").unwrap();
+        let plan = MergePlan::new(&server, &spec, &adapter).expect("a local base of the same quant can be merged");
+        assert!(plan.ready().is_none(), "nothing merged yet");
+        std::fs::create_dir_all(&plan.dir).unwrap();
+        let stale = plan.dir.join("d1-search-merged-000000000000-Q8_0.gguf");
+        std::fs::write(&stale, b"old").unwrap();
+        std::fs::write(&plan.out, b"merged").unwrap();
+        assert_eq!(plan.ready(), Some((plan.out.clone(), spec.mmproj.clone())));
+        assert!(!stale.exists(), "a merge of an earlier adapter is removed");
+        std::fs::write(&adapter, b"b").unwrap();
+        assert_ne!(MergePlan::new(&server, &spec, &adapter).unwrap().out, plan.out, "a new adapter makes a new merge");
+        let _ = std::fs::remove_file(&plan.out);
     }
 
     #[test]

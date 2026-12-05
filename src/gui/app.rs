@@ -505,6 +505,25 @@ fn paint_folder(ui: &egui::Ui, rect: egui::Rect, color: Color32) {
     ));
 }
 
+/// Start the search model as soon as a query is being typed, so its startup (seconds on a CPU-only PC)
+/// overlaps the typing instead of the search. An unused server is released by the idle timer.
+fn warm_search_model(core: &Arc<Core>) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if core.model.is_loaded() || core.model.is_loading() {
+        return;
+    }
+    let mut last = LAST.lock().unwrap();
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+        return;
+    }
+    *last = Some(Instant::now());
+    let core = core.clone();
+    std::thread::spawn(move || {
+        let cfg = core.cfg_snapshot();
+        let _ = core.model.warm(&cfg);
+    });
+}
+
 fn search_icon(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(17.0), egui::Sense::hover());
     let center = rect.left_top() + Vec2::new(6.6, 6.6);
@@ -1374,6 +1393,7 @@ impl NameliaApp {
                 let r = ui.add(te);
                 if r.changed() {
                     self.search.reset_expansion_for_new_query();
+                    warm_search_model(&self.core);
                 }
                 if self.search.focus {
                     r.request_focus();

@@ -274,6 +274,7 @@ pub fn run_watch_loop(core: Arc<Core>) -> Result<()> {
                 core.model.reap_idle(&config);
                 core.titles.reap_idle(&config);
                 core.semantic.reap_idle(&config);
+                core.model.prepare_search_adapter(&config);
                 last_reap = Instant::now();
             }
         } else if !worker_ready {
