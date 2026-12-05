@@ -1,6 +1,6 @@
 [package]
 name = "namelia"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Resident app for macOS & Windows: local AI auto-naming and natural-language search for images & videos (LiquidAI d1 decision models)"
 license = "MIT"
