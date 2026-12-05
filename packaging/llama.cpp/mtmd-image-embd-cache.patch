@@ -1,0 +1,79 @@
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index e99d257..186b664 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -28,7 +28,9 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <climits>
++#include <list>
+ #include <map>
++#include <string>
+ #include <mutex>
+ #include <type_traits>
+ #include <vector>
+@@ -824,6 +826,13 @@ struct mtmd_context {
+     // held by every public function that runs a graph, the internals never lock
+     std::mutex compute_mutex;
+ 
++    // Namelia patch: image embeddings reused across requests, keyed by the image's content hash
++    // (sha256 of the file bytes, set by mtmd_helper). Size from MTMD_IMAGE_EMBD_CACHE_MB; 0 or unset = off.
++    using embd_entry = std::pair<std::string, std::vector<float>>;
++    std::list<embd_entry> embd_cache_lru; // front = most recently used
++    std::map<std::string, std::list<embd_entry>::iterator> embd_cache_index;
++    size_t embd_cache_bytes = 0;
++
+     std::unique_ptr<mtmd_subcontext> ctx_v; // vision
+     std::unique_ptr<mtmd_subcontext> ctx_a; // audio
+     std::vector<float> out_embd; // image embedding vector
+@@ -4596,6 +4605,28 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
+         }
+     }
+ 
++    // Namelia patch: one image seen before reuses its embedding (see mtmd_context::embd_cache_lru).
++    static const size_t embd_cache_cap = [] {
++        const char * v = getenv("MTMD_IMAGE_EMBD_CACHE_MB");
++        return v ? (size_t) strtoull(v, nullptr, 10) << 20 : (size_t) 0;
++    }();
++    std::string cache_key;
++    if (embd_cache_cap > 0 && batch->entries.size() == 1) {
++        const auto * c0 = batch->entries[0];
++        if (c0->type == MTMD_INPUT_CHUNK_TYPE_IMAGE && c0->tokens_image && !c0->tokens_image->id.empty()) {
++            const auto & ti = *c0->tokens_image;
++            cache_key = ti.id + "/" + std::to_string(ti.nx) + "x" + std::to_string(ti.ny) + "/" + std::to_string(ti.n_tokens());
++            auto * ctx = batch->ctx;
++            auto it = ctx->embd_cache_index.find(cache_key);
++            if (it != ctx->embd_cache_index.end()) {
++                ctx->embd_cache_lru.splice(ctx->embd_cache_lru.begin(), ctx->embd_cache_lru, it->second);
++                batch->output_embd = it->second->second;
++                LOG_DBG("%s: image embedding cache hit\n", __func__);
++                return 0;
++            }
++        }
++    }
++
+     // represent the whole batch as one single chunk
+     mtmd::input_chunk_ptr batch_chunk(mtmd_input_chunk_copy(batch->entries[0]));
+     if (batch_chunk->tokens_image) {
+@@ -4633,6 +4664,21 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
+         batch->ctx,
+         batch_chunk.get(),
+         batch->output_embd);
++    if (res == 0 && !cache_key.empty()) {
++        auto * ctx = batch->ctx;
++        const size_t size = batch->output_embd.size() * sizeof(float);
++        if (size <= embd_cache_cap) {
++            ctx->embd_cache_lru.emplace_front(cache_key, batch->output_embd);
++            ctx->embd_cache_index[cache_key] = ctx->embd_cache_lru.begin();
++            ctx->embd_cache_bytes += size;
++            while (ctx->embd_cache_bytes > embd_cache_cap) {
++                auto & last = ctx->embd_cache_lru.back();
++                ctx->embd_cache_bytes -= last.second.size() * sizeof(float);
++                ctx->embd_cache_index.erase(last.first);
++                ctx->embd_cache_lru.pop_back();
++            }
++        }
++    }
+     return res;
+ }
+ 

@@ -1,6 +1,6 @@
 //! d1 decision-model runtime: a lazily started, idle-unloaded `llama-server` sidecar
 //! speaking the `/v1/systemone` API (choice / score / noul answers, zero output tokens).
-use crate::config::{log_path, support_dir, Config};
+use crate::config::{log_path, support_dir, Config, ModelSpec};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::net::TcpListener;
@@ -155,6 +155,116 @@ fn kill_stale(pid_file: &Path) {
     }
 }
 
+/// MB of image encodings the decision server keeps between questions (about 0.6 MB per photo with
+/// d1-omni-600M). Read by the patched engine (packaging/llama.cpp); other llama.cpp builds ignore it.
+const DECISION_IMAGE_CACHE_MB: u32 = 64;
+
+/// Hugging Face hub cache as llama.cpp's `-hf` uses it (common/hf-cache.cpp).
+fn hf_cache_dir() -> Option<PathBuf> {
+    let vars: [(&str, &[&str]); 5] = [
+        ("LLAMA_CACHE", &[]),
+        ("HF_HUB_CACHE", &[]),
+        ("HUGGINGFACE_HUB_CACHE", &[]),
+        ("HF_HOME", &["hub"]),
+        ("XDG_CACHE_HOME", &["huggingface", "hub"]),
+    ];
+    for (var, sub) in vars {
+        if let Some(base) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            return Some(sub.iter().fold(PathBuf::from(base), |p, s| p.join(s)));
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".cache").join("huggingface").join("hub"))
+}
+
+/// The downloaded weights and projector of `repo:quant` in a hub cache, if both are there.
+fn hf_cached_model(cache: &Path, spec: &ModelSpec) -> Option<(PathBuf, PathBuf)> {
+    let (repo, quant) = spec.hf.split_once(':')?;
+    let repo_dir = cache.join(format!("models--{}", repo.replace('/', "--")));
+    let mut snapshots = Vec::new();
+    if let Ok(rev) = std::fs::read_to_string(repo_dir.join("refs").join("main")) {
+        snapshots.push(repo_dir.join("snapshots").join(rev.trim()));
+    }
+    if let Ok(entries) = std::fs::read_dir(repo_dir.join("snapshots")) {
+        snapshots.extend(entries.flatten().map(|e| e.path()));
+    }
+    let suffix = format!("-{}.gguf", quant.to_ascii_lowercase());
+    snapshots.into_iter().find_map(|dir| {
+        let files: Vec<PathBuf> = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).collect();
+        let pick = |projector: bool| {
+            files.iter().find(|p| {
+                let name = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                name.ends_with(&suffix) && name.starts_with("mmproj") == projector && p.is_file()
+            }).cloned()
+        };
+        Some((pick(false)?, pick(true)?))
+    })
+}
+
+/// The bundled search adapter merged into the d1 weights, made once with the engine's own tools
+/// (llama-export-lora, then llama-quantize back to the base quant). Applying the rank-16 adapter costs
+/// extra matrix products on every question, about a quarter of a warm visual check on Apple GPUs; the
+/// merged weights answer within ~0.01 of it. Returns the merged weights and the projector to pass with
+/// them. None (load the adapter with --lora) until the base model is downloaded, for a local model of
+/// another quant, or when the tools are not bundled (official engine builds, the Windows zip).
+fn merged_decision_model(server: &Path, spec: &ModelSpec, adapter: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    use sha2::Digest;
+    let (_, quant) = spec.hf.split_once(':')?;
+    let (base, projector) = match &spec.gguf {
+        Some(gguf) => {
+            let name = gguf.file_name()?.to_string_lossy().to_ascii_lowercase();
+            if !name.ends_with(&format!("-{}.gguf", quant.to_ascii_lowercase())) {
+                return None;
+            }
+            (gguf.clone(), spec.mmproj.clone())
+        }
+        None => {
+            let (base, projector) = hf_cached_model(&hf_cache_dir()?, spec)?;
+            (base, Some(projector))
+        }
+    };
+    let tool = |name: &str| server.with_file_name(if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() });
+    let (export, quantize) = (tool("llama-export-lora"), tool("llama-quantize"));
+    if !export.is_file() || !quantize.is_file() {
+        return None;
+    }
+    // Named by content, so a new adapter or a new base download makes a new file. Hub files are links to
+    // blobs named by their own hash.
+    let mut hash = sha2::Sha256::new();
+    hash.update(std::fs::read(adapter).ok()?);
+    hash.update(std::fs::canonicalize(&base).ok()?.file_name()?.to_string_lossy().as_bytes());
+    hash.update(std::fs::metadata(&base).ok()?.len().to_le_bytes());
+    let tag: String = hash.finalize()[..6].iter().map(|b| format!("{b:02x}")).collect();
+    let dir = support_dir().join("models");
+    let out = dir.join(format!("d1-search-merged-{tag}-{quant}.gguf"));
+    if out.is_file() {
+        return Some((out, projector));
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let pid = std::process::id();
+    let f16 = dir.join(format!(".d1-search-merged-{tag}-{pid}-f16.part"));
+    let part = dir.join(format!(".d1-search-merged-{tag}-{pid}.part"));
+    let run = |cmd: &mut std::process::Command| {
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    };
+    let made = run(crate::platform::command(&export).arg("-m").arg(&base).arg("--lora").arg(adapter).arg("-o").arg(&f16))
+        && run(crate::platform::command(&quantize).arg(&f16).arg(&part).arg(quant))
+        && std::fs::rename(&part, &out).is_ok();
+    let _ = std::fs::remove_file(&f16);
+    let _ = std::fs::remove_file(&part);
+    if !made {
+        eprintln!("Could not merge the search adapter into {}; loading it separately", base.display());
+        return None;
+    }
+    // Merges of an earlier adapter or base are no longer used.
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("d1-search-merged-") && entry.path() != out {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Some((out, projector))
+}
+
 /// The llama-server binary: an explicit path, one bundled next to the app (Windows zip:
 /// `llama\llama-server.exe`; macOS app: `Contents/MacOS/llama/llama-server`), PATH, or Homebrew's location (GUI apps get a minimal PATH).
 pub fn llama_server_path(cfg: &Config) -> std::path::PathBuf {
@@ -274,9 +384,20 @@ impl ModelManager {
             bail!("Install Microsoft Visual C++ Redistributable (x64) to use the bundled llama-server: {}",
                 crate::platform::VC_RUNTIME_DOWNLOAD);
         }
+        // Search with the bundled adapter starts from the adapter merged into the d1 weights when that
+        // file can be made; otherwise the adapter is loaded with --lora.
+        let merged = match (self.purpose, &adapter, spec) {
+            (Purpose::Decisions, Some(adapter), Some(spec)) => merged_decision_model(&server_path, spec, adapter),
+            _ => None,
+        };
         let mut cmd = crate::platform::command(&server_path);
         cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()]);
-        if let Some(spec) = spec {
+        if let Some((model, projector)) = &merged {
+            cmd.arg("-m").arg(model);
+            if let Some(projector) = projector {
+                cmd.arg("--mmproj").arg(projector);
+            }
+        } else if let Some(spec) = spec {
             if let Some(model) = &spec.gguf {
                 cmd.arg("-m").arg(model);
             } else {
@@ -300,8 +421,12 @@ impl ModelManager {
         if self.purpose == Purpose::Titles {
             cmd.args(["--reasoning", "off"]);
         }
-        if let Some(adapter) = &adapter {
+        if let Some(adapter) = adapter.as_ref().filter(|_| merged.is_none()) {
             cmd.arg("--lora").arg(adapter);
+        }
+        if self.purpose == Purpose::Decisions {
+            // A repeat search over the same photos then runs only the language model on them.
+            cmd.env("MTMD_IMAGE_EMBD_CACHE_MB", DECISION_IMAGE_CACHE_MB.to_string());
         }
         // d1 reads each question bidirectionally, so a whole question must fit in one batch.
         let batch = match (&adapter, self.purpose) {
@@ -522,6 +647,48 @@ impl Drop for ModelManager {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    fn d1_spec() -> ModelSpec {
+        ModelSpec { hf: "LiquidAI/d1-omni-600M-GGUF:Q8_0".into(), gguf: None, mmproj: None, mmproj_url: None }
+    }
+
+    #[test]
+    fn hub_cache_lookup_finds_weights_and_projector_of_the_requested_quant() {
+        let cache = tempfile::tempdir().unwrap();
+        let repo = cache.path().join("models--LiquidAI--d1-omni-600M-GGUF");
+        let snap = repo.join("snapshots").join("abc123");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs").join("main"), "abc123\n").unwrap();
+        assert_eq!(hf_cached_model(cache.path(), &d1_spec()), None, "nothing downloaded yet");
+        for name in ["d1-omni-600M-Q4_K_M.gguf", "d1-omni-600M-Q8_0.gguf"] {
+            std::fs::write(snap.join(name), b"w").unwrap();
+        }
+        assert_eq!(hf_cached_model(cache.path(), &d1_spec()), None, "projector still missing");
+        std::fs::write(snap.join("mmproj-d1-omni-600M-Q8_0.gguf"), b"p").unwrap();
+        assert_eq!(
+            hf_cached_model(cache.path(), &d1_spec()),
+            Some((snap.join("d1-omni-600M-Q8_0.gguf"), snap.join("mmproj-d1-omni-600M-Q8_0.gguf")))
+        );
+    }
+
+    #[test]
+    fn adapter_stays_separate_without_the_merge_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = dir.path().join("llama-server");
+        std::fs::write(&server, b"").unwrap();
+        let adapter = dir.path().join("adapter.gguf");
+        std::fs::write(&adapter, b"a").unwrap();
+        assert_eq!(merged_decision_model(&server, &d1_spec(), &adapter), None);
+        // A local model of another quant keeps the adapter separate even with the tools present.
+        for tool in ["llama-export-lora", "llama-quantize"] {
+            std::fs::write(dir.path().join(tool), b"").unwrap();
+        }
+        let mut custom = d1_spec();
+        custom.gguf = Some(dir.path().join("my-d1-finetune-F16.gguf"));
+        std::fs::write(custom.gguf.as_ref().unwrap(), b"w").unwrap();
+        assert_eq!(merged_decision_model(&server, &custom, &adapter), None);
+    }
 
     #[test]
     fn startup_child_is_not_idle_reaped_and_shutdown_does_not_wait_for_startup() {

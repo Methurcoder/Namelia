@@ -10,7 +10,7 @@ Names come from LiquidAI's generative models **LFM2.5-VL-450M** (lightweight, de
 
 Unzip `Namelia-macOS.zip` and move `Namelia.app` to Applications. Nothing else needs to be installed.
 
-- llama.cpp's `llama-server` (Metal build) is bundled in `Namelia.app/Contents/MacOS/llama/`
+- llama.cpp's `llama-server` (Metal build) is bundled in `Namelia.app/Contents/MacOS/llama/`. It is built from the b12844 source with the patch in `packaging/llama.cpp` (image encodings reused during search), together with `llama-export-lora` and `llama-quantize`, which merge the search adapter into d1 once
 - OCR uses macOS Vision (Japanese + English), video frames AVFoundation, audio Core Audio (`afconvert`), and thumbnails / image conversion `sips` — all built into macOS
 - `ffmpeg` is optional. With it, Namelia can also analyze formats Core Audio / AVFoundation cannot read (such as WebM) and convert more video formats (`brew install ffmpeg`)
 - The naming and search models are each downloaded from Hugging Face the first time they are used. After that, Namelia works offline
@@ -51,7 +51,7 @@ scripts/build-app.sh --install   # build Namelia.app and install it to /Applicat
 open /Applications/Namelia.app
 ```
 
-You can also open `app/Namelia.xcodeproj` in Xcode and build it there. The Rust engine is built automatically and embedded as `Contents/MacOS/namelia-engine`; `scripts/build-app.sh` also bundles `llama-server` (downloaded once into `dist/cache/`).
+You can also open `app/Namelia.xcodeproj` in Xcode and build it there. The Rust engine is built automatically and embedded as `Contents/MacOS/namelia-engine`; `scripts/build-app.sh` also bundles `llama-server`, built once from source into `dist/cache/` by `scripts/build-engine-macos.sh` (needs CMake, and the network to fetch BoringSSL). With `NAMELIA_OFFICIAL_LLAMA=1` it bundles the official release binaries instead (no image reuse; the adapter is loaded with `--lora`).
 
 ### Mac distribution zip
 

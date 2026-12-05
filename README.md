@@ -10,7 +10,7 @@ macOS / Windows で常駐する、**完全ローカル** な画像・動画・�
 
 `Namelia-macOS.zip` を展開して `Namelia.app` を「アプリケーション」へ移すだけです。追加のインストールは要りません。
 
-- llama.cpp の `llama-server`（Metal 版）を `Namelia.app/Contents/MacOS/llama/` に同梱しています
+- llama.cpp の `llama-server`（Metal 版）を `Namelia.app/Contents/MacOS/llama/` に同梱しています。b12844 のソースに `packaging/llama.cpp` のパッチ（検索中に画像の読み取り結果を使い回す）を当ててビルドしたもので、検索用アダプターを d1 に一度だけ合成する `llama-export-lora` と `llama-quantize` も入っています
 - OCR は macOS Vision（日本語＋英語）、動画のフレームは AVFoundation、音声は Core Audio（`afconvert`）、サムネイル／画像変換は `sips`。すべて標準搭載です
 - `ffmpeg` は任意です。入れると、WebM など Core Audio / AVFoundation が読めない形式の解析と動画の形式変換が増えます（`brew install ffmpeg`）
 - 命名用・検索用モデルはそれぞれ初回利用時に Hugging Face から取得します。ダウンロード後はオフラインで使えます
@@ -50,7 +50,7 @@ scripts/build-app.sh --install   # Namelia.app をビルドして /Applications 
 open /Applications/Namelia.app
 ```
 
-`app/Namelia.xcodeproj` を Xcode で開いてビルドすることもできます。ビルド中に Rust エンジンが自動でビルドされ、`Contents/MacOS/namelia-engine` に組み込まれます。
+`app/Namelia.xcodeproj` を Xcode で開いてビルドすることもできます。ビルド中に Rust エンジンが自動でビルドされ、`Contents/MacOS/namelia-engine` に組み込まれます。`scripts/build-app.sh` は、`llama-server` を初回だけ `scripts/build-engine-macos.sh` でソースからビルドして `dist/cache/` に置きます（CMake と、BoringSSL 取得のためのネットワークが必要）。`NAMELIA_OFFICIAL_LLAMA=1` を付けると、公式リリースのバイナリを同梱します（画像の使い回しなし、アダプターは `--lora` で読み込み）。
 
 ### Mac版の配布ZIP
 
