@@ -721,6 +721,36 @@ struct SearchView: View {
                         } primaryAction: { ids in
                             if let hit = model.hits.first(where: { ids.contains($0.id) }) { open(hit) }
                         }
+                        // Inset, not an overlay: the list scrolls its last row (もっと見る) above the bar,
+                        // and the bar stays out of the inspector.
+                        .safeAreaInset(edge: .bottom, spacing: 0) {
+                            if let cluster = clusteredFolder {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "folder.fill")
+                                        .foregroundStyle(NameliaTheme.gold)
+                                    Text("\(cluster.url.lastPathComponent) に\(cluster.count)件集中")
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                    Button("フォルダを含めて検索") {
+                                        model.includeFolders = true
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(NameliaTheme.accent)
+                                    .controlSize(.small)
+                                    Button("開く") {
+                                        NSWorkspace.shared.open(cluster.url)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 1))
+                                .shadow(color: .black.opacity(0.20), radius: 10, y: 4)
+                                .padding(.bottom, 14)
+                            }
+                        }
 
                         if let hit = selectedHit {
                             Divider()
@@ -736,34 +766,6 @@ struct SearchView: View {
                                 } : nil
                             )
                             .frame(width: 245)
-                        }
-                    }
-                    .overlay(alignment: .bottom) {
-                        if let cluster = clusteredFolder {
-                            HStack(spacing: 10) {
-                                Image(systemName: "folder.fill")
-                                    .foregroundStyle(NameliaTheme.gold)
-                                Text("\(cluster.url.lastPathComponent) に\(cluster.count)件集中")
-                                    .font(.caption.weight(.medium))
-                                    .lineLimit(1)
-                                Button("フォルダを含めて検索") {
-                                    model.includeFolders = true
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(NameliaTheme.accent)
-                                .controlSize(.small)
-                                Button("開く") {
-                                    NSWorkspace.shared.open(cluster.url)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 1))
-                            .shadow(color: .black.opacity(0.20), radius: 10, y: 4)
-                            .padding(.bottom, 14)
                         }
                     }
                 }
