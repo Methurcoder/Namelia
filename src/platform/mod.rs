@@ -12,6 +12,14 @@ mod windows;
 #[cfg(windows)]
 pub use self::windows::*;
 
+/// Render at 200 dpi, bounded to a 4096 px long edge on unusually large PDF pages.
+fn pdf_export_dimensions(width: f64, height: f64, units_per_inch: f64) -> anyhow::Result<(u32, u32)> {
+    anyhow::ensure!(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0,
+        "PDF page has invalid dimensions");
+    let scale = (200.0 / units_per_inch).min(4096.0 / width.max(height));
+    Ok(((width * scale).round().max(1.0) as u32, (height * scale).round().max(1.0) as u32))
+}
+
 /// A child process that never flashes a console window (Windows) — use for every helper tool.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[allow(unused_mut)]

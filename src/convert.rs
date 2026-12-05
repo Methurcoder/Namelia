@@ -18,15 +18,18 @@ use std::path::{Path, PathBuf};
 use crate::platform::command;
 use std::process::{Command, Stdio};
 
+mod pdf;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fmt {
     Jpeg, Png, Heic, Tiff, Gif, Bmp, Webp, Avif,
     Mp4, Mov, M4v, Webm, Mkv, Avi,
     Mp3, M4a, Wav, Aac, Flac,
+    Pdf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Domain { Image, Video, Audio }
+pub enum Domain { Image, Video, Audio, Document }
 
 impl Fmt {
     pub fn from_ext(ext: &str) -> Option<Fmt> {
@@ -51,6 +54,7 @@ impl Fmt {
             "wav" => Wav,
             "aac" => Aac,
             "flac" => Flac,
+            "pdf" => Pdf,
             _ => return None,
         })
     }
@@ -77,6 +81,7 @@ impl Fmt {
             "audio/x-wav" | "audio/wav" => Wav,
             "audio/aac" => Aac,
             "audio/x-flac" | "audio/flac" => Flac,
+            "application/pdf" => Pdf,
             _ => return None,
         })
     }
@@ -87,6 +92,7 @@ impl Fmt {
             Jpeg => "jpg", Png => "png", Heic => "heic", Tiff => "tiff", Gif => "gif", Bmp => "bmp",
             Webp => "webp", Avif => "avif", Mp4 => "mp4", Mov => "mov", M4v => "m4v", Webm => "webm",
             Mkv => "mkv", Avi => "avi", Mp3 => "mp3", M4a => "m4a", Wav => "wav", Aac => "aac", Flac => "flac",
+            Pdf => "pdf",
         }
     }
 
@@ -96,6 +102,7 @@ impl Fmt {
             Jpeg | Png | Heic | Tiff | Gif | Bmp | Webp | Avif => Domain::Image,
             Mp4 | Mov | M4v | Webm | Mkv | Avi => Domain::Video,
             Mp3 | M4a | Wav | Aac | Flac => Domain::Audio,
+            Pdf => Domain::Document,
         }
     }
 
@@ -129,6 +136,7 @@ pub fn real_format(path: &Path) -> Option<Fmt> {
 #[derive(Debug)]
 pub enum Outcome {
     Converted { from: Fmt, to: Fmt, backup: PathBuf },
+    PdfExported { original: PathBuf, output: PathBuf, pages: Vec<PathBuf> },
     /// Conversion failed; the file was protected and renamed back to a correct extension.
     Reverted { to: PathBuf, reason: String },
     Skipped(String),
@@ -335,10 +343,27 @@ fn image_to_video(src: &Path, from: Fmt, to: Fmt, out: &Path) -> Result<()> {
     ffmpeg(if from == Fmt::Gif { &gif_args } else { &["-xerror"] }, src, &extra, out)
 }
 
+const PDF_INPUT_UNSUPPORTED: &str = "PDFへの変換に対応しているのはJPEG画像だけです。";
+const PDF_OUTPUT_UNSUPPORTED: &str = "PDFから書き出せる画像形式はJPEGです。";
+
+fn unsupported_pdf_conversion(from: Option<Fmt>, to: Option<Fmt>) -> Option<&'static str> {
+    if to == Some(Fmt::Pdf) && !matches!(from, Some(Fmt::Jpeg | Fmt::Pdf)) {
+        Some(PDF_INPUT_UNSUPPORTED)
+    } else if from == Some(Fmt::Pdf) && !matches!(to, Some(Fmt::Pdf | Fmt::Jpeg)) {
+        Some(PDF_OUTPUT_UNSUPPORTED)
+    } else {
+        None
+    }
+}
+
 /// Convert `src` (real format `from`) into `out` as `to`.
 pub fn transcode(src: &Path, from: Fmt, to: Fmt, out: &Path) -> Result<()> {
     use Domain::*;
+    if let Some(reason) = unsupported_pdf_conversion(Some(from), Some(to)) {
+        bail!("{reason}");
+    }
     match (from.domain(), to.domain()) {
+        (Image, Document) if from == Fmt::Jpeg && to == Fmt::Pdf => pdf::from_jpeg(src, out),
         (Image, Image) => image_to_image(src, from, to, out),
         (Image, Video) if matches!(from, Fmt::Gif | Fmt::Webp) => image_to_video(src, from, to, out),
         (Video, Image) if to == Fmt::Gif => ffmpeg(
@@ -401,6 +426,7 @@ pub fn verify(out: &Path, to: Fmt, src: &Path) -> Result<()> {
         bail!("output is {} instead of {}", got.ext(), to.ext());
     }
     match to.domain() {
+        Domain::Document => pdf::verify(out)?,
         Domain::Image => {
             let native_ok = if cfg!(target_os = "macos") {
                 command("/usr/bin/sips")
@@ -467,12 +493,31 @@ fn copy_times(from_meta: &std::fs::Metadata, to: &Path) {
 
 /// The user renamed `prev` -> `path` changing only the extension. Convert the content in place.
 pub fn convert_after_ext_change(path: &Path, prev: &Path) -> Outcome {
-    let Some(from) = real_format(path) else { return Outcome::Skipped("unknown real format".into()) };
-    let Some(to) = ext_of(path).as_deref().and_then(Fmt::from_ext) else {
+    let from = real_format(path);
+    let to = ext_of(path).as_deref().and_then(Fmt::from_ext);
+    // Reject unsupported PDF conversions before copying the source to backups.
+    if let Some(reason) = unsupported_pdf_conversion(from, to) {
+        return restore_extension(path, ext_of(prev).as_deref(), reason.into());
+    }
+    let Some(from) = from else { return Outcome::Skipped("unknown real format".into()) };
+    let Some(to) = to else {
         return Outcome::Skipped("unknown target extension".into());
     };
     if from.compatible(to) {
         return Outcome::Skipped("content already matches the extension".into());
+    }
+    if from == Fmt::Pdf && to == Fmt::Jpeg {
+        // Keep the original PDF where it was, so the JPEG outputs are exports, not replacements.
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let ext = ext_of(prev).filter(|ext| Fmt::from_ext(ext) == Some(Fmt::Pdf));
+        let original = unique_path(dir, &stem_of(path), Some(ext.as_deref().unwrap_or("pdf")), None);
+        if let Err(error) = rename_excl(path, &original) {
+            return Outcome::Reverted { to: path.to_path_buf(), reason: format!("PDFを元の拡張子に戻せませんでした。{error:#}") };
+        }
+        return match pdf::to_jpeg(&original) {
+            Ok((output, pages)) => Outcome::PdfExported { original, output, pages },
+            Err(error) => Outcome::Reverted { to: original, reason: format!("{error:#}") },
+        };
     }
     let orig_meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -504,23 +549,36 @@ pub fn convert_after_ext_change(path: &Path, prev: &Path) -> Outcome {
 
 /// Protect the file: give it back an extension that matches its real content.
 fn revert(path: &Path, prev: &Path, real: Fmt, reason: String) -> Outcome {
-    let dir = path.parent().unwrap_or(Path::new("."));
     let prev_ext = ext_of(prev);
     let ext = match prev_ext.as_deref().and_then(Fmt::from_ext) {
         Some(f) if f.compatible(real) || f == real => prev_ext.clone().unwrap(),
         _ => real.ext().to_string(),
     };
-    let target = unique_path(dir, &stem_of(path), Some(&ext), Some(path));
+    restore_extension(path, Some(&ext), reason)
+}
+
+fn restore_extension(path: &Path, ext: Option<&str>, reason: String) -> Outcome {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let target = unique_path(dir, &stem_of(path), ext, Some(path));
     match rename_excl(path, &target) {
         Ok(()) => Outcome::Reverted { to: target, reason },
         Err(e) => Outcome::Reverted { to: path.to_path_buf(), reason: format!("{reason}; also could not restore extension: {e}") },
     }
 }
 
-/// Manual conversion (`namelia convert FILE EXT`): writes a new file, moves the original to backups.
+/// Manual conversion: keeps the original in backups, or in place for PDF page exports.
 pub fn convert_manual(path: &Path, ext: &str) -> Result<(PathBuf, PathBuf)> {
-    let from = real_format(path).context("unknown real format")?;
-    let to = Fmt::from_ext(ext).context("unknown target extension")?;
+    let from = real_format(path);
+    let to = Fmt::from_ext(ext);
+    if let Some(reason) = unsupported_pdf_conversion(from, to) {
+        bail!("{reason}");
+    }
+    let from = from.context("unknown real format")?;
+    let to = to.context("unknown target extension")?;
+    if from == Fmt::Pdf && to == Fmt::Jpeg {
+        let (output, _) = pdf::to_jpeg(path)?;
+        return Ok((output, path.to_path_buf()));
+    }
     let dir = path.parent().unwrap_or(Path::new("."));
     let target = unique_path(dir, &stem_of(path), Some(to.ext()), None);
     let tmp = temp_beside(&target);
@@ -553,6 +611,51 @@ pub fn cleanup_backups(keep_days: u32) {
 mod tests {
     use super::*;
     use base64::Engine;
+
+    #[test]
+    fn jpeg_pdf_embeds_original_jpeg_and_protects_bad_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = image::RgbImage::from_pixel(40, 28, image::Rgb([47, 119, 200]));
+        let jpeg_path = dir.path().join("original.jpg");
+        let pdf_path = dir.path().join("output.pdf");
+        image.save(&jpeg_path).unwrap();
+        let bytes = std::fs::read(&jpeg_path).unwrap();
+        transcode(&jpeg_path, Fmt::Jpeg, Fmt::Pdf, &pdf_path).unwrap();
+        verify(&pdf_path, Fmt::Pdf, &jpeg_path).unwrap();
+        let pdf = std::fs::read(&pdf_path).unwrap();
+        assert!(pdf.windows(bytes.len()).any(|window| window == bytes));
+
+        let damaged = dir.path().join("damaged.jpg");
+        std::fs::write(&damaged, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(convert_manual(&damaged, "pdf").is_err());
+        assert_eq!(std::fs::read(&damaged).unwrap(), bytes[..bytes.len() / 2]);
+        assert!(!dir.path().join("damaged.pdf").exists());
+    }
+
+    #[test]
+    fn unsupported_pdf_renames_restore_the_original_extension_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let previous = dir.path().join("video.mp4");
+        let next = dir.path().join("video.pdf");
+        let video = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+        std::fs::write(&previous, b"unrelated file").unwrap();
+        std::fs::write(&next, video).unwrap();
+        assert_eq!(real_format(&next), Some(Fmt::Mp4));
+        let Outcome::Reverted { to, reason } = convert_after_ext_change(&next, &previous) else {
+            panic!("unsupported conversion should revert the extension");
+        };
+        assert_eq!(reason, PDF_INPUT_UNSUPPORTED);
+        assert_eq!(ext_of(&to).as_deref(), Some("mp4"));
+        assert_eq!(std::fs::read(&to).unwrap(), video);
+        assert_eq!(std::fs::read(&previous).unwrap(), b"unrelated file");
+        assert!(!next.exists());
+
+        let src = dir.path().join("clip.mpeg");
+        let renamed = dir.path().join("clip.pdf");
+        std::fs::write(&renamed, b"unknown format").unwrap();
+        assert!(matches!(convert_after_ext_change(&renamed, &src), Outcome::Reverted { to, .. } if to == src));
+        assert_eq!(std::fs::read(&src).unwrap(), b"unknown format");
+    }
 
     #[test]
     fn webp_to_gif_keeps_animation_and_still_targets_are_rejected() {

@@ -38,14 +38,13 @@ pub fn demo_frames(src: &Path, dir: &Path) -> anyhow::Result<Vec<Frame>> {
 #[cfg(target_os = "macos")]
 mod av {
 use super::Frame;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use objc2::{rc::{autoreleasepool, Retained}, AnyThread};
 use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
-use objc2_core_foundation::{CFString, CFURL, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImage};
 use objc2_core_media::CMTime;
 use objc2_foundation::{NSString, NSURL};
-use objc2_image_io::CGImageDestination;
 use std::path::Path;
 
 const WIDTH: usize = 96;
@@ -118,7 +117,7 @@ unsafe fn sample(src: &Path, count: usize, max: u32, dir: &Path, positions: Opti
                 continue;
             }
             let path = dir.join(format!("sample_{i:02}.jpg"));
-            write_jpeg(&image, &path)?;
+            crate::platform::write_cg_jpeg(&image, &path)?;
             result.push(Frame { path, position, blank: is_blank(&preview) });
             previous = Some(preview);
         }
@@ -159,21 +158,6 @@ fn lettering(pixels: &Preview) -> f32 {
         }
     }
     strokes as f32 / (WIDTH * HEIGHT) as f32
-}
-
-fn write_jpeg(image: &CGImage, path: &Path) -> Result<()> {
-    let url = CFURL::from_file_path(path).context("invalid frame path")?;
-    let jpeg = CFString::from_str("public.jpeg");
-    // No optional properties are passed to ImageIO.
-    unsafe {
-        let dest = CGImageDestination::with_url(&url, &jpeg, 1, None)
-            .context("cannot create frame JPEG")?;
-        dest.add_image(image, None);
-        if !dest.finalize() {
-            bail!("cannot write frame JPEG");
-        }
-    }
-    Ok(())
 }
 
 }

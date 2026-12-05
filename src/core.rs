@@ -644,6 +644,25 @@ impl Core {
                         fsutil::notify("Namelia", &format!("{} を {} → {} に変換しました", name_of(new), from.ext(), to.ext()));
                     }
                 }
+                Outcome::PdfExported { original, output, pages } => {
+                    let identities: Vec<_> = pages.iter().filter_map(|path| {
+                        let (dev, inode, birth) = identity(path).ok()?;
+                        Some((path.clone(), dev, inode, birth))
+                    }).collect();
+                    let mut db = self.db.lock().unwrap();
+                    // Register the generated JPEGs before the watcher handles their events.
+                    let result = db.set_path(row.id, &original).and_then(|()| db.record_baseline_batch(&identities));
+                    drop(db);
+                    if let Err(error) = result {
+                        self.log(format!("could not register exported PDF pages: {error:#}"));
+                    }
+                    self.trigger_content_index();
+                    self.log(format!("exported {} PDF page(s) to {}", pages.len(), output.display()));
+                    if cfg.notify {
+                        fsutil::notify("Namelia", &format!("{} の{}ページをJPEGに書き出しました。保存先は {} です。",
+                            name_of(&original), pages.len(), name_of(&output)));
+                    }
+                }
                 Outcome::Reverted { to, reason } => {
                     let _ = self.db.lock().unwrap().set_path(row.id, &to);
                     self.log(format!("conversion failed, file protected as {}: {reason}", to.display()));

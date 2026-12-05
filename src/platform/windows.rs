@@ -221,25 +221,50 @@ pub fn sample_video_at(src: &Path, positions: &[f64], max: u32, dir: &Path) -> R
     Ok(out)
 }
 
-/// First page of a PDF as a PNG (Windows.Data.Pdf).
-pub fn render_pdf_page(src: &Path, max: u32, out: &Path) -> Result<PathBuf> {
-    use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
-    use windows::Storage::Streams::InMemoryRandomAccessStream;
-    let file = StorageFile::GetFileFromPathAsync(&winrt_path(src)?)?.join()?;
-    let doc = PdfDocument::LoadFromFileAsync(&file)?.join()?;
-    if doc.PageCount()? == 0 {
-        bail!("empty PDF");
+pub(crate) struct PdfPages(windows::Data::Pdf::PdfDocument);
+
+impl PdfPages {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let file = StorageFile::GetFileFromPathAsync(&winrt_path(path)?)?.join()?;
+        let doc = windows::Data::Pdf::PdfDocument::LoadFromFileAsync(&file)?.join()
+            .context("PDFを開けませんでした。パスワードで保護されている可能性があります。")?;
+        Ok(Self(doc))
     }
-    let page = doc.GetPage(0)?;
-    let size = page.Size()?;
-    let scale = max as f32 / size.Width.max(size.Height).max(1.0);
+
+    pub(crate) fn len(&self) -> Result<usize> {
+        Ok(self.0.PageCount()? as usize)
+    }
+
+    pub(crate) fn render_jpeg(&self, index: usize, out: &Path) -> Result<()> {
+        let page = self.0.GetPage(u32::try_from(index)?)?;
+        let size = page.Size()?;
+        let (w, h) = super::pdf_export_dimensions(size.Width.into(), size.Height.into(), 96.0)?;
+        crate::imaging::save_jpeg(&render_pdf_bitmap(&page, w, h)?, out, 90)
+    }
+}
+
+fn render_pdf_bitmap(page: &windows::Data::Pdf::PdfPage, width: u32, height: u32) -> Result<image::DynamicImage> {
+    use windows::Data::Pdf::PdfPageRenderOptions;
+    use windows::Storage::Streams::InMemoryRandomAccessStream;
     let opts = PdfPageRenderOptions::new()?;
-    opts.SetDestinationWidth(((size.Width * scale) as u32).max(1))?;
-    opts.SetDestinationHeight(((size.Height * scale) as u32).max(1))?;
+    opts.SetDestinationWidth(width)?;
+    opts.SetDestinationHeight(height)?;
     let stream = InMemoryRandomAccessStream::new()?;
     page.RenderWithOptionsToStreamAsync(&stream, &opts)?.join()?;
-    let img = stream_to_image(&stream.cast()?)?;
-    img.save(out)?;
+    stream_to_image(&stream.cast()?)
+}
+
+/// First page of a PDF as a PNG (Windows.Data.Pdf).
+pub fn render_pdf_page(src: &Path, max: u32, out: &Path) -> Result<PathBuf> {
+    let doc = PdfPages::open(src)?;
+    if doc.len()? == 0 {
+        bail!("empty PDF");
+    }
+    let page = doc.0.GetPage(0)?;
+    let size = page.Size()?;
+    let scale = max as f32 / size.Width.max(size.Height).max(1.0);
+    let (width, height) = (((size.Width * scale) as u32).max(1), ((size.Height * scale) as u32).max(1));
+    render_pdf_bitmap(&page, width, height)?.save(out)?;
     Ok(out.to_path_buf())
 }
 

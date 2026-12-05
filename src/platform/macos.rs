@@ -1,6 +1,9 @@
 //! macOS: Vision OCR, AVFoundation frames, sips thumbnails, Spotlight dates, AppleScript notices.
 use super::command;
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Context, Result};
+use objc2_core_foundation::{CFRetained, CFString, CFURL, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo, CGPDFBox, CGPDFDocument, CGPDFPage};
+use objc2_image_io::CGImageDestination;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -42,6 +45,58 @@ fn available_physical_memory() -> Option<u64> {
     let available_pages = u64::from(stats.free_count)
         + u64::from(stats.inactive_count.min(stats.external_page_count));
     Some(available_pages * page_size as u64)
+}
+
+pub(crate) fn write_cg_jpeg(image: &CGImage, path: &Path) -> Result<()> {
+    let url = CFURL::from_file_path(path).context("invalid JPEG path")?;
+    let jpeg = CFString::from_str("public.jpeg");
+    // Both ImageIO calls accept no optional properties here.
+    unsafe {
+        let dest = CGImageDestination::with_url(&url, &jpeg, 1, None)
+            .context("cannot create JPEG")?;
+        dest.add_image(image, None);
+        ensure!(dest.finalize(), "cannot write JPEG");
+    }
+    Ok(())
+}
+
+pub(crate) struct PdfPages(CFRetained<CGPDFDocument>);
+
+impl PdfPages {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let url = CFURL::from_file_path(path).context("invalid PDF path")?;
+        let doc = CGPDFDocument::with_url(Some(&url)).context("PDFを開けませんでした。")?;
+        ensure!(CGPDFDocument::is_unlocked(Some(&doc)), "PDFがロックされています。");
+        Ok(Self(doc))
+    }
+
+    pub(crate) fn len(&self) -> Result<usize> {
+        Ok(CGPDFDocument::number_of_pages(Some(&self.0)))
+    }
+
+    pub(crate) fn render_jpeg(&self, index: usize, out: &Path) -> Result<()> {
+        let page = CGPDFDocument::page(Some(&self.0), index + 1).context("PDF page is missing")?;
+        let crop = CGPDFPage::box_rect(Some(&page), CGPDFBox::CropBox);
+        let (mut w, mut h) = (crop.size.width, crop.size.height);
+        if CGPDFPage::rotation_angle(Some(&page)).rem_euclid(180) == 90 {
+            (w, h) = (h, w);
+        }
+        let (width, height) = super::pdf_export_dimensions(w, h, 72.0)?;
+        let rect = CGRect::new(CGPoint::ZERO, CGSize::new(width.into(), height.into()));
+        let space = CGColorSpace::new_device_rgb().context("PDF color space unavailable")?;
+        // Null storage tells Core Graphics to allocate and own its bounded bitmap.
+        let ctx = unsafe {
+            CGBitmapContextCreate(std::ptr::null_mut(), width as usize, height as usize,
+                8, 0, Some(&space), CGImageAlphaInfo::NoneSkipLast.0)
+        }.context("cannot allocate PDF page bitmap")?;
+        CGContext::set_rgb_fill_color(Some(&ctx), 1.0, 1.0, 1.0, 1.0);
+        CGContext::fill_rect(Some(&ctx), rect);
+        CGContext::concat_ctm(Some(&ctx),
+            CGPDFPage::drawing_transform(Some(&page), CGPDFBox::CropBox, rect, 0, true));
+        CGContext::draw_pdf_page(Some(&ctx), Some(&page));
+        let image = CGBitmapContextCreateImage(Some(&ctx)).context("cannot render PDF page")?;
+        write_cg_jpeg(&image, out)
+    }
 }
 
 /// Naming frame sampler (AVFoundation).
