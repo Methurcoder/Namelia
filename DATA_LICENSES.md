@@ -11,7 +11,7 @@
 | [MS COCO 2017](https://cocodataset.org) train の注釈（キャプション・物体） | CC BY 4.0 | 画像ライセンスが CC BY 2.0、"No known copyright restrictions"、"United States Government Work" の画像 14,000 枚に限定 |
 | [STAIR Captions v1.2](https://github.com/STAIR-Lab-CIT/STAIR-captions) | CC BY 4.0 | 同じ COCO 画像の日本語キャプション |
 | [Open Images V7](https://storage.googleapis.com/openimages/web/index.html) validation/test の人手検証済みラベル | 注釈 CC BY 4.0、画像 CC BY 2.0 | CC BY 2.0 の画像 16,000 枚。人手で「写っている／写っていない」と確認されたラベルを使用 |
-| [Localized Narratives](https://google.github.io/localized-narratives/) の Open Images validation/test 説明文 | CC BY 4.0 | 上と同じ Open Images 画像のうち 7,523 枚の説明文から検索語を作成（画像は追加していない） |
+| [Localized Narratives](https://google.github.io/localized-narratives/) の Open Images validation/test 説明文 | CC BY 4.0 | 上と同じ Open Images 画像のうち 15,085 枚の説明文から検索語を作成（画像は追加していない） |
 | [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507)（リビジョン `cdbee75f17c01a7cc42f958dc650907174af0554`） | Apache-2.0 | COCO キャプションと Localized Narratives の説明文から日英の検索語を作成し、クラス名を日本語に翻訳 |
 | [LiquidAI d1-omni-600M](https://huggingface.co/LiquidAI/d1-omni-600M/tree/02b55d7076f15129e59ab3f94783f32c4b088674) | LFM Open License v1.0 | 基盤モデル。英語の質問への自身の回答を教師にした |
 

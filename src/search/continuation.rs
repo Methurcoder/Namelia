@@ -32,7 +32,7 @@ impl VisualJudge {
                 if score < *accept {
                     return Ok(None);
                 }
-                apply_d1_score(&mut cand, Some(score));
+                apply_d1_score(&mut cand, Some(score), super::visual_d1_weight(cfg, query));
                 let score = if cand.exact > 0 {
                     0.88 + cand.exact as f32 * 0.045 + cand.score.clamp(0.0, 1.0) * 0.02
                 } else {

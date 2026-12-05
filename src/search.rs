@@ -1745,10 +1745,10 @@ fn score_hybrid_cands(cands: &mut [Cand], hint: Option<Kind>) {
     }
 }
 
-fn apply_d1_score(cand: &mut Cand, model: Option<f32>) {
+fn apply_d1_score(cand: &mut Cand, model: Option<f32>, visual_weight: f32) {
     if let Some(m) = model {
         cand.model = Some(m);
-        let weight = if cand.visual { 0.65 } else { 0.25 };
+        let weight = if cand.visual { visual_weight } else { 0.25 };
         cand.score = (1.0 - weight) * cand.score + weight * m;
     }
 }
@@ -1769,6 +1769,7 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
 ) -> Vec<Hit> {
     let require_visual = cfg.search_use_images && visual_subject;
     let visual_accept = require_visual.then(|| visual_accept(cfg, query));
+    let visual_weight = visual_d1_weight(cfg, query);
     let make_plan = |slot: &mut Option<VisualPlan>, cands: &[Cand], checked: &[usize]| {
         if let Some(accept) = visual_accept.filter(|_| !cancel.load(Ordering::Relaxed)) {
             *slot = VisualPlan::capture(cands, checked, VisualJudge::General { query: query.to_owned(), accept });
@@ -1895,10 +1896,10 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
                     let mut snap = cands[..preview_len].to_vec();
                     for &(cidx, model) in &checked_results {
                         if cidx < preview_len {
-                            apply_d1_score(&mut snap[cidx], model);
+                            apply_d1_score(&mut snap[cidx], model, visual_weight);
                         } else if model.is_some() {
                             let mut cand = cands[cidx].clone();
-                            apply_d1_score(&mut cand, model);
+                            apply_d1_score(&mut cand, model, visual_weight);
                             snap.push(cand);
                         }
                     }
@@ -1910,7 +1911,7 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
         });
         for (idx, model) in checked_results {
             checks.push(idx);
-            apply_d1_score(&mut cands[idx], model);
+            apply_d1_score(&mut cands[idx], model, visual_weight);
         }
         visual_scheduler = Some(sched.into_inner().unwrap());
     } else if d1_checks > 0 {
@@ -1950,10 +1951,10 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
                     let mut snap = cands[..preview_len].to_vec();
                     for (&idx, &model) in checks.iter().zip(&models) {
                         if idx < preview_len {
-                            apply_d1_score(&mut snap[idx], model);
+                            apply_d1_score(&mut snap[idx], model, visual_weight);
                         } else if model.is_some() {
                             let mut cand = cands[idx].clone();
-                            apply_d1_score(&mut cand, model);
+                            apply_d1_score(&mut cand, model, visual_weight);
                             snap.push(cand);
                         }
                     }
@@ -1964,7 +1965,7 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
             }
         });
         for (&idx, model) in checks.iter().zip(models) {
-            apply_d1_score(&mut cands[idx], model);
+            apply_d1_score(&mut cands[idx], model, visual_weight);
         }
     }
 
@@ -1986,7 +1987,7 @@ const VISUAL_D1_ACCEPT: f32 = 0.93;
 /// Namelia's Japanese visual adapter ranks Japanese image questions far better than base d1, but answers
 /// them less emphatically, so its matches need a lower bar. With the adapter one question is enough (a second,
 /// statement-form check did not help on held-out dev images). Chosen on those dev images, not the benchmark.
-const VISUAL_D1_ACCEPT_ADAPTED: f32 = 0.47;
+const VISUAL_D1_ACCEPT_ADAPTED: f32 = 0.48;
 
 /// True when a Japanese visual query is judged by d1 with Namelia's Japanese visual adapter.
 fn adapted_japanese_visual(cfg: &Config, query: &str) -> bool {
@@ -1994,6 +1995,16 @@ fn adapted_japanese_visual(cfg: &Config, query: &str) -> bool {
 }
 
 /// d1 score a candidate needs to be shown for a query that asks for something visible.
+/// Share of an accepted image's score that comes from d1 rather than the filename/OCR/semantic match. With the
+/// adapter, d1's answer carries most of the signal for photos with machine-made names, so it gets more weight.
+/// Chosen on held-out dev images searched through the app, not the benchmark.
+const VISUAL_D1_WEIGHT: f32 = 0.65;
+const VISUAL_D1_WEIGHT_ADAPTED: f32 = 0.90;
+
+pub(super) fn visual_d1_weight(cfg: &Config, query: &str) -> f32 {
+    if adapted_japanese_visual(cfg, query) { VISUAL_D1_WEIGHT_ADAPTED } else { VISUAL_D1_WEIGHT }
+}
+
 fn visual_accept(cfg: &Config, query: &str) -> f32 {
     if adapted_japanese_visual(cfg, query) {
         VISUAL_D1_ACCEPT_ADAPTED
@@ -2407,6 +2418,22 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert!(hits[0].path.ends_with("IMG_0001.png"));
         assert!(!hits[0].weak);
+    }
+
+    #[test]
+    fn adapted_visual_weight_lets_d1_outrank_filename_noise() {
+        let dir = tempfile::tempdir().unwrap();
+        let rank = |weight: f32| {
+            let mut right = dummy_cand(dir.path(), 1, "IMG_0001.png", Kind::Image);
+            let mut noisy = dummy_cand(dir.path(), 2, "IMG_0002.png", Kind::Image);
+            right.score = 0.05;
+            noisy.score = 0.50;
+            apply_d1_score(&mut right, Some(0.90), weight);
+            apply_d1_score(&mut noisy, Some(0.70), weight);
+            right.score > noisy.score
+        };
+        assert!(!rank(VISUAL_D1_WEIGHT));
+        assert!(rank(VISUAL_D1_WEIGHT_ADAPTED));
     }
 
     #[test]
