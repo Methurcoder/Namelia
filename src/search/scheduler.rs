@@ -1,12 +1,19 @@
 use super::{visual_kind, Cand};
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const SESSION_GAP_SECS: i64 = 6 * 3600;
 /// Looks per folder in the old sampling's first round (middle, oldest, newest).
 const BREADTH_LOOKS: usize = 3;
 /// When at most this many of those looks are left, they come before following a lone hit.
 const BREADTH_FIRST_CHECKS: usize = 40;
+/// Pseudo-count each folder gets when a person's search history weights the folder order
+/// (Dirichlet smoothing). With little history every folder keeps close to an even share of looks;
+/// the more history points at a folder, the larger its share.
+const PRIOR_PSEUDO_COUNT: f32 = 4.0;
+/// Part of the folder order that follows history; the rest stays even, because the file being
+/// looked for may be somewhere this person has never searched before.
+const PRIOR_SHARE: f32 = 0.5;
 const PROBE_DISTRIBUTION: &[(usize, usize)] = &[
     (1, 2),
     (0, 1),
@@ -41,11 +48,14 @@ struct TimeCluster {
 }
 
 struct FolderStats {
+    dir: Option<PathBuf>,
     cluster_ids: Vec<usize>,
     remaining: usize,
     allocated: usize,
     checked: usize,
     hits: usize,
+    /// Share of exploring looks relative to an average folder (1.0 without personal history).
+    weight: f32,
 }
 
 /// Adaptive visual-candidate scheduler that interleaves cross-folder/chronological
@@ -123,6 +133,29 @@ impl VisualScheduler {
         Self::new_with_filter(cands, preferred_cap, true)
     }
 
+    /// Weight the exploring looks by where this person's searches usually end. `evidence` counts,
+    /// per folder, past finds there (see `personal::folder_evidence`). Folders without evidence keep
+    /// getting looks, only less often; with no evidence the order is exactly the unweighted one.
+    pub(super) fn with_folder_evidence(self, evidence: &HashMap<PathBuf, f32>) -> Self {
+        self.with_folder_evidence_smoothed(evidence, PRIOR_PSEUDO_COUNT, PRIOR_SHARE)
+    }
+
+    fn with_folder_evidence_smoothed(mut self, evidence: &HashMap<PathBuf, f32>, pseudo: f32, share: f32) -> Self {
+        let count = |f: &FolderStats| f.dir.as_ref().and_then(|d| evidence.get(d)).copied().unwrap_or(0.0).max(0.0);
+        let total: f32 = self.folders.iter().map(count).sum();
+        if total <= 0.0 || self.folders.len() < 2 {
+            return self;
+        }
+        let n = self.folders.len() as f32;
+        // Posterior share of the folder (Dirichlet), relative to an even 1/n, mixed with the even
+        // order. The weights still average 1, so a batch keeps its size and splits differently.
+        let scale = n / (total + pseudo * n);
+        for f in &mut self.folders {
+            f.weight = (1.0 - share) + share * (count(f) + pseudo) * scale;
+        }
+        self
+    }
+
     fn new_with_filter(cands: &[Cand], preferred_cap: usize, only_images: bool) -> Self {
         let eligible = |cand: &Cand| {
             let kind_ok = if only_images {
@@ -154,15 +187,15 @@ impl VisualScheduler {
             }
         }
 
-        let mut raw_folders: Vec<Vec<usize>> = by_folder.into_values().collect();
+        let mut raw_folders: Vec<(Option<&Path>, Vec<usize>)> = by_folder.into_iter().collect();
         // Keep the same deterministic folder tie-breaker as `ordered_candidates`.
-        raw_folders.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
+        raw_folders.sort_by(|(_, a), (_, b)| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
 
         let mut folders = Vec::with_capacity(raw_folders.len());
         let mut clusters = Vec::new();
         let mut loc_of = vec![None; cands.len()];
 
-        for (folder_id, mut indices) in raw_folders.into_iter().enumerate() {
+        for (folder_id, (dir, mut indices)) in raw_folders.into_iter().enumerate() {
             indices.sort_by_key(|&idx| (cands[idx].entry.sort_timestamp(), cands[idx].entry.id, idx));
 
             // Partition sorted folder items into chronological sessions.
@@ -223,11 +256,13 @@ impl VisualScheduler {
             }
 
             folders.push(FolderStats {
+                dir: dir.map(Path::to_path_buf),
                 cluster_ids,
                 remaining: folder_remaining,
                 allocated: 0,
                 checked: 0,
                 hits: 0,
+                weight: 1.0,
             });
         }
 
@@ -379,7 +414,12 @@ impl VisualScheduler {
             .iter()
             .enumerate()
             .filter(|(_, f)| f.remaining > 0)
-            .min_by_key(|&(fid, f)| (f.allocated, fid))
+            .min_by(|(a_id, a), (b_id, b)| {
+                // Weighted round robin: a folder with twice the weight gets twice the looks.
+                let a_turn = (a.allocated + 1) as f32 / a.weight;
+                let b_turn = (b.allocated + 1) as f32 / b.weight;
+                a_turn.total_cmp(&b_turn).then(a_id.cmp(b_id))
+            })
             .map(|(fid, _)| fid)?;
 
         let cluster_id = self.folders[folder_id]
@@ -1141,5 +1181,219 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The order with personal folder weights (`pseudo` as in `with_folder_evidence_smoothed`), up to `cap` checks.
+    fn personal_order(cands: &[Cand], observed_hit: &[bool], prior: Option<(&HashMap<PathBuf, f32>, f32, f32)>, cap: usize) -> Vec<usize> {
+        const BATCH: usize = 40;
+        let mut sched = VisualScheduler::new(cands, BATCH / 3);
+        if let Some((evidence, pseudo, share)) = prior {
+            sched = sched.with_folder_evidence_smoothed(evidence, pseudo, share);
+        }
+        let mut order = Vec::new();
+        while sched.remaining() > 0 && order.len() < cap {
+            sched.begin_batch(BATCH.min(sched.remaining()));
+            while let Some(idx) = sched.next_candidate() {
+                order.push(idx);
+                sched.record_outcome(idx, observed_hit[idx]);
+            }
+        }
+        order
+    }
+
+    #[test]
+    fn folder_evidence_without_history_keeps_the_even_order() {
+        let (cands, _) = make_dataset(&[(6, 20, 3), (2, 5, 1), (4, 8, 2), (1, 3, 1)]);
+        let none = vec![false; cands.len()];
+        let even = personal_order(&cands, &none, None, usize::MAX);
+        let empty = personal_order(&cands, &none, Some((&HashMap::new(), PRIOR_PSEUDO_COUNT, PRIOR_SHARE)), usize::MAX);
+        assert_eq!(even, empty);
+        // Evidence for a folder that has no candidates changes nothing either.
+        let elsewhere = HashMap::from([(PathBuf::from("/nowhere"), 30.0)]);
+        assert_eq!(even, personal_order(&cands, &none, Some((&elsewhere, PRIOR_PSEUDO_COUNT, PRIOR_SHARE)), usize::MAX));
+    }
+
+    #[test]
+    fn folder_evidence_gives_the_usual_folder_more_looks_but_every_folder_a_first_look() {
+        let (cands, layout) = make_dataset(&[(20, 30, 2), (20, 30, 2), (20, 30, 2), (20, 30, 2), (20, 30, 2), (20, 30, 2)]);
+        let dir = |f: usize| cands[layout[f][0][0]].entry.path.parent().unwrap().to_path_buf();
+        let evidence = HashMap::from([(dir(4), 30.0)]);
+        let order = personal_order(&cands, &vec![false; cands.len()], Some((&evidence, PRIOR_PSEUDO_COUNT, PRIOR_SHARE)), 40);
+        let folder_of = |idx: usize| layout.iter().position(|f| f.iter().any(|s| s.contains(&idx))).unwrap();
+        let looks: Vec<usize> = (0..6).map(|f| order.iter().filter(|&&i| folder_of(i) == f).count()).collect();
+        assert!(looks[4] >= 3 * looks.iter().enumerate().filter(|&(f, _)| f != 4).map(|(_, &n)| n).max().unwrap(), "{looks:?}");
+        assert!(looks.iter().all(|&n| n >= 1), "{looks:?}");
+        assert_eq!(folder_of(order[0]), 4);
+    }
+
+    /// A person's searches usually end in a few folders. Weighting the exploring looks by that history
+    /// should find a target there sooner and cost little when the target is where history never pointed.
+    /// Rule written before choosing PRIOR_PSEUDO_COUNT / PRIOR_SHARE: the highest "found in the first
+    /// 40" for mixed targets (10 and 50 finds, clean and FN30) among settings that, for targets
+    /// elsewhere, keep at least 2/3 of the even order's "found in the first 40" and at most 1.25x its
+    /// mean first hit. Only b4 s.5 passed (2026-12-05).
+    /// `NAMELIA_HOME=<scratch> cargo test --release --no-default-features --lib stress_test_personal_folder_prior -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn stress_test_personal_folder_prior() {
+        const SEEDS: u64 = 300;
+        const CAP: usize = 1000;
+        const BASE_TS: i64 = 1_700_000_000;
+        const HABIT: [f64; 6] = [0.55, 0.15, 0.10, 0.08, 0.07, 0.05];
+        // (label, pseudo-count, share of the order that follows history)
+        const SETTINGS: [(&str, Option<(f32, f32)>); 7] = [
+            ("even", None),
+            ("b1 s.5", Some((1.0, 0.5))),
+            ("b2 s.5", Some((2.0, 0.5))),
+            ("b4 s.5", Some((4.0, 0.5))),
+            ("b1 s.7", Some((1.0, 0.7))),
+            ("b2 s.7", Some((2.0, 0.7))),
+            ("b2 s1", Some((2.0, 1.0))),
+        ];
+        // Where the target is: in a folder drawn from the habit, 70% habit / 30% any folder, or never in a habit folder.
+        const TARGETS: [&str; 3] = ["habit", "mixed", "elsewhere"];
+        const CONDITIONS: [(&str, usize, usize); 3] = [("clean", 0, 0), ("FN30", 0, 30), ("FP10", 10, 0)];
+        const HISTORY: [usize; 3] = [3, 10, 50];
+
+        fn pick(rng: &mut Rng, weights: &[f64]) -> usize {
+            let total: f64 = weights.iter().sum();
+            let mut x = (rng.next_u64() % 1_000_000) as f64 / 1_000_000.0 * total;
+            for (i, &w) in weights.iter().enumerate() {
+                if x < w {
+                    return i;
+                }
+                x -= w;
+            }
+            weights.len() - 1
+        }
+
+        #[derive(Default)]
+        struct Acc {
+            ttfh: Vec<f64>,
+            in40: usize,
+            in120: usize,
+        }
+        let mut acc: Vec<Acc> = (0..HISTORY.len() * TARGETS.len() * CONDITIONS.len() * SETTINGS.len())
+            .map(|_| Acc::default())
+            .collect();
+        let slot = |h: usize, t: usize, c: usize, s: usize| ((h * TARGETS.len() + t) * CONDITIONS.len() + c) * SETTINGS.len() + s;
+
+        let t0 = Instant::now();
+        for seed in 0..SEEDS {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (seed + 1).wrapping_mul(0x1000_0000_01B3));
+            // A library like a real one: a few big folders (screenshots, camera roll), some mid, many small.
+            let mut sizes = vec![900usize, 500, 300, 200, 150];
+            sizes.extend((0..10).map(|_| 40 + rng.gen_range(81)));
+            sizes.extend((0..25).map(|_| 5 + rng.gen_range(26)));
+            let mut cands = Vec::new();
+            let mut layout: Vec<Vec<Vec<usize>>> = Vec::new();
+            for (fi, &size) in sizes.iter().enumerate() {
+                let dir = format!("/library/folder_{fi:02}");
+                let mut ts = BASE_TS + fi as i64 * 3_600;
+                let mut left = size;
+                let mut sessions = Vec::new();
+                while left > 0 {
+                    let len = (3 + rng.gen_range(38)).min(left);
+                    let session: Vec<usize> = (0..len)
+                        .map(|k| {
+                            let id = cands.len() as i64 + 1;
+                            cands.push(synthetic_cand(id, &dir, &format!("IMG_{id:05}.jpg"), ts + k as i64 * 15));
+                            cands.len() - 1
+                        })
+                        .collect();
+                    sessions.push(session);
+                    left -= len;
+                    ts += (1 + rng.gen_range(10)) as i64 * 86_400;
+                }
+                layout.push(sessions);
+            }
+            let folders = sizes.len();
+            let dir_of = |f: usize| PathBuf::from(format!("/library/folder_{f:02}"));
+            // The habit: the most searched folder is one of the three biggest, five others anywhere.
+            let mut habit = vec![rng.gen_range(3)];
+            while habit.len() < HABIT.len() {
+                let f = rng.gen_range(folders);
+                if !habit.contains(&f) {
+                    habit.push(f);
+                }
+            }
+            let evidence: Vec<HashMap<PathBuf, f32>> = HISTORY
+                .iter()
+                .map(|&opens| {
+                    let mut ev = HashMap::new();
+                    for _ in 0..opens {
+                        *ev.entry(dir_of(habit[pick(&mut rng, &HABIT)])).or_insert(0.0) += 1.0;
+                    }
+                    ev
+                })
+                .collect();
+            let others: Vec<usize> = (0..folders).filter(|f| !habit.contains(f)).collect();
+
+            for ti in 0..TARGETS.len() {
+                let folder = match ti {
+                    0 => habit[pick(&mut rng, &HABIT)],
+                    1 if rng.gen_range(10) < 7 => habit[pick(&mut rng, &HABIT)],
+                    1 => rng.gen_range(folders),
+                    _ => others[rng.gen_range(others.len())],
+                };
+                let session = &layout[folder][rng.gen_range(layout[folder].len())];
+                let len = (2 + rng.gen_range(7)).min(session.len());
+                let start = rng.gen_range(session.len() - len + 1);
+                let mut truth = vec![false; cands.len()];
+                for &idx in &session[start..start + len] {
+                    truth[idx] = true;
+                }
+                let rolls: Vec<usize> = (0..cands.len()).map(|_| rng.gen_range(100)).collect();
+                for (ci, &(_, fp, fneg)) in CONDITIONS.iter().enumerate() {
+                    let observed: Vec<bool> =
+                        (0..cands.len()).map(|i| if truth[i] { rolls[i] >= fneg } else { rolls[i] < fp }).collect();
+                    let visible: Vec<bool> = truth.iter().zip(&observed).map(|(&t, &o)| t && o).collect();
+                    let n = visible.iter().filter(|&&v| v).count();
+                    if n == 0 {
+                        continue;
+                    }
+                    for (hi, ev) in evidence.iter().enumerate() {
+                        for (si, &(_, prior)) in SETTINGS.iter().enumerate() {
+                            let order = personal_order(&cands, &observed, prior.map(|(p, s)| (ev, p, s)), CAP);
+                            let ttfh = order.iter().position(|&i| visible[i]).map_or(CAP + 1, |p| p + 1);
+                            let a = &mut acc[slot(hi, ti, ci, si)];
+                            a.ttfh.push(ttfh as f64);
+                            a.in40 += usize::from(ttfh <= 40);
+                            a.in120 += usize::from(ttfh <= 120);
+                        }
+                    }
+                }
+            }
+        }
+
+        println!("\nPersonal folder weights: {SEEDS} libraries of ~3,300 images in 40 folders; first hit within {CAP} checks (else {})", CAP + 1);
+        println!("cell = mean first hit (p90) / found in the first 40 / within 120");
+        for (hi, &opens) in HISTORY.iter().enumerate() {
+            for (ti, target) in TARGETS.iter().enumerate() {
+                println!("\n[{opens} past finds, target {target}]");
+                print!("  {:<6}", "");
+                for (label, _) in SETTINGS {
+                    print!(" | {label:^22}");
+                }
+                println!();
+                for (ci, &(cond, _, _)) in CONDITIONS.iter().enumerate() {
+                    print!("  {cond:<6}");
+                    for si in 0..SETTINGS.len() {
+                        let a = &acc[slot(hi, ti, ci, si)];
+                        let n = a.ttfh.len().max(1) as f64;
+                        let mean = a.ttfh.iter().sum::<f64>() / n;
+                        print!(
+                            " | {:>5.1} ({:>4.0}) {:>3.0}%/{:>3.0}%",
+                            mean,
+                            p90(&a.ttfh),
+                            100.0 * a.in40 as f64 / n,
+                            100.0 * a.in120 as f64 / n
+                        );
+                    }
+                    println!();
+                }
+            }
+        }
+        println!("\n({:.1} s)", t0.elapsed().as_secs_f64());
     }
 }

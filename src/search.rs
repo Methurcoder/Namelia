@@ -19,6 +19,7 @@ use unicode_normalization::UnicodeNormalization;
 mod extra;
 mod appearance;
 mod continuation;
+mod personal;
 mod scheduler;
 
 pub(crate) use continuation::{VisualCursor, VisualPlan, VisualSearches};
@@ -884,6 +885,12 @@ fn search_corpus_streaming<F: FnMut(SearchUpdate)>(
     let folders_first = folder_intent && !scope.include_files;
     let mut emitter = ProgressEmitter::new(on_update).with_folders(initial_folders, limit, folders_first);
     let had_candidates = !cands.is_empty();
+    // Folders where this person's searches usually end get more of the visual search's first looks.
+    let evidence = if had_candidates && cfg.search_use_images {
+        personal::folder_evidence(cfg, &db.lock().unwrap(), effective_query, &cands)
+    } else {
+        HashMap::new()
+    };
     let appearance_query = if cfg.search_use_images && text_target.is_none() && filter_kind.is_none_or(visual_kind) {
         appearance::Appearance::from_query(effective_norm)
     } else {
@@ -893,7 +900,7 @@ fn search_corpus_streaming<F: FnMut(SearchUpdate)>(
         vec![]
     } else if let Some(appearance) = appearance_query {
         let budget = cfg.search_rerank_top.clamp(10, 200);
-        let scheduler = Mutex::new(scheduler::VisualScheduler::new(&cands, budget / 3));
+        let scheduler = Mutex::new(scheduler::VisualScheduler::new(&cands, budget / 3).with_folder_evidence(&evidence));
         scheduler.lock().unwrap().begin_batch(budget);
         let hits = appearance.search(cfg, model, &cands, &scheduler, budget, limit, cancel, &mut emitter);
         if let Some(plan) = plan.filter(|_| !cancel.load(Ordering::Relaxed)) {
@@ -903,14 +910,14 @@ fn search_corpus_streaming<F: FnMut(SearchUpdate)>(
     } else if let Some((phrase, _)) = text_target {
         search_written_text(cfg, cands, phrase, limit, cancel, &mut emitter)
     } else if hybrid {
-        hybrid_search(cfg, model, semantic, db, cands, effective_query, limit, hint, subject.is_some(), cancel, plan, &mut emitter)
+        hybrid_search(cfg, model, semantic, db, cands, effective_query, limit, hint, subject.is_some(), cancel, plan, &evidence, &mut emitter)
     } else {
         let cap = cfg.search_rerank_top.max(limit);
         prune_dead_head(&mut cands, cap);
         if let Some(plan) = plan.filter(|_| cfg.search_use_images && subject.is_some() && cands.len() > cap) {
             *plan = VisualPlan::capture(&cands[cap..], &[], VisualJudge::General {
                 query: effective_query.to_owned(), accept: visual_accept(cfg, effective_query),
-            });
+            }, &evidence);
         }
         cands.truncate(cap);
         if cands.is_empty() {
@@ -1765,6 +1772,7 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
     visual_subject: bool,
     cancel: &AtomicBool,
     plan: Option<&mut Option<VisualPlan>>,
+    evidence: &HashMap<PathBuf, f32>,
     emitter: &mut ProgressEmitter<F>,
 ) -> Vec<Hit> {
     let require_visual = cfg.search_use_images && visual_subject;
@@ -1772,7 +1780,7 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
     let visual_weight = visual_d1_weight(cfg, query);
     let make_plan = |slot: &mut Option<VisualPlan>, cands: &[Cand], checked: &[usize]| {
         if let Some(accept) = visual_accept.filter(|_| !cancel.load(Ordering::Relaxed)) {
-            *slot = VisualPlan::capture(cands, checked, VisualJudge::General { query: query.to_owned(), accept });
+            *slot = VisualPlan::capture(cands, checked, VisualJudge::General { query: query.to_owned(), accept }, evidence);
         }
     };
     prune_dead_head(&mut cands, 2);
@@ -1849,7 +1857,7 @@ fn hybrid_search<F: FnMut(SearchUpdate)>(
         // Unnamed photos can lack any searchable text. Use the configured visual budget with
         // adaptive folder/time-cluster feedback instead of locking a static batch order up front.
         let budget = cfg.search_rerank_top.clamp(10, 200);
-        let mut scheduler = scheduler::VisualScheduler::new(&cands, budget / 3);
+        let mut scheduler = scheduler::VisualScheduler::new(&cands, budget / 3).with_folder_evidence(evidence);
         let d1_checks = budget.min(scheduler.remaining());
         scheduler.begin_batch(d1_checks);
         visual_scheduler = Some(scheduler);

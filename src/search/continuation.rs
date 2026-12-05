@@ -4,7 +4,8 @@ use crate::config::Config;
 use crate::model::ModelManager;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -51,8 +52,8 @@ pub(crate) struct VisualPlan {
 }
 
 impl VisualPlan {
-    pub(super) fn capture(cands: &[Cand], checked: &[usize], judge: VisualJudge) -> Option<Self> {
-        let mut scheduler = VisualScheduler::new_images_only(cands, IMAGE_BATCH / 3);
+    pub(super) fn capture(cands: &[Cand], checked: &[usize], judge: VisualJudge, evidence: &HashMap<PathBuf, f32>) -> Option<Self> {
+        let mut scheduler = VisualScheduler::new_images_only(cands, IMAGE_BATCH / 3).with_folder_evidence(evidence);
         scheduler.mark_checked(checked);
         Self::from_scheduler(cands.to_vec(), scheduler, judge)
     }

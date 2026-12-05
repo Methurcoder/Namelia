@@ -63,6 +63,14 @@ impl From<FileRow> for IndexCandidate {
     }
 }
 
+/// A search that ended with the user opening a result (`Core::record_open`).
+#[derive(Debug, Clone)]
+pub struct SearchFind {
+    pub query: String,
+    pub opened: PathBuf,
+    pub ts: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct HistoryRow {
     pub id: i64,
@@ -499,6 +507,26 @@ impl Db {
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .filter_map(|r| r.ok())
             .filter_map(|(t, p)| serde_json::from_str(&p).ok().map(|v| (t, v)))
+            .collect();
+        Ok(rows)
+    }
+
+    /// The most recent searches that ended with an opened result, newest first.
+    pub fn search_finds(&self, limit: usize) -> Result<Vec<SearchFind>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT payload, ts FROM feedback WHERE task='search' ORDER BY id DESC LIMIT ?1")?;
+        let rows = st
+            .query_map([limit as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .filter_map(|r| r.ok())
+            .filter_map(|(payload, ts)| {
+                let v: serde_json::Value = serde_json::from_str(&payload).ok()?;
+                Some(SearchFind {
+                    query: v.get("query")?.as_str()?.to_owned(),
+                    opened: PathBuf::from(v.get("opened")?.as_str()?),
+                    ts,
+                })
+            })
             .collect();
         Ok(rows)
     }
