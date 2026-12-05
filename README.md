@@ -18,9 +18,9 @@ macOS / Windows で常駐する、**完全ローカル** な画像・動画・�
 ## Windows
 
 Windows 10/11（x64）で `Namelia-Windows-x64.zip` を展開し、`Namelia.exe` を開きます。
-同梱の推論エンジンに必要な Visual C++ ランタイム（x64）が見つからない場合、初回起動時にダウンロードするか確認します。同意すると [Microsoftからの公式ダウンロード](https://aka.ms/vc14/vc_redist.x64.exe) が開きます。ダウンロード後、インストーラーを実行してください。
+同梱の推論エンジンは Visual C++ ランタイムなしで動きます。公式リリースの llama.cpp を同梱した版（`NAMELIA_OFFICIAL_LLAMA=1`）でランタイム（x64）が見つからない場合は、初回起動時にダウンロードするか確認します。同意すると [Microsoftからの公式ダウンロード](https://aka.ms/vc14/vc_redist.x64.exe) が開きます。ダウンロード後、インストーラーを実行してください。
 
-- llama.cpp の CPU ビルドを同梱しています。GPU は使わず **RAM だけ** で動きます（d1-2B 使用中は約 2 GB）。4 GB VRAM の機械でもそのまま使えます。GPU を使う場合は、設定の「モデル」で対応する CUDA / Vulkan 版の `llama-server.exe` の絶対パスを指定し、GPU を有効にします。
+- llama.cpp の CPU ビルドを同梱しています。b12844 のソースに `packaging/llama.cpp` のパッチ（検索中に画像の読み取り結果を使い回す）を当てて MinGW でビルドしたもので、検索用アダプターを d1 に一度だけ合成する `llama-export-lora.exe` と `llama-quantize.exe` も入っています。GPU は使わず **RAM だけ** で動きます（d1-2B 使用中は約 2 GB）。4 GB VRAM の機械でもそのまま使えます。GPU を使う場合は、設定の「モデル」で対応する CUDA / Vulkan 版の `llama-server.exe` の絶対パスを指定し、GPU を有効にします。
 - OCR は Windows.Media.Ocr、動画のフレームは Windows の Media Foundation を使います。FFmpeg を入れると、Omniによる動画の音声解析と動画の形式変換も使えます。
 - 初回起動時に、エクスプローラーの右クリック（「Nameliaで名前を付ける…」「Nameliaで元の名前に戻す」）と `namelia://` を登録します（HKCU のみで、管理者権限は不要です）。
 - Ctrl + Alt + N で検索画面を開きます。
@@ -36,6 +36,8 @@ brew install mingw-w64                          # Windows 向けクロスビル�
 scripts/package-windows.sh                      # dist/Namelia-Windows-x64.zip
 scripts/package-macos.sh --preview              # dist/Namelia-macOS-Preview.zip
 ```
+
+`scripts/package-windows.sh` は、`llama.cpp` を初回だけ `scripts/build-engine-windows.sh` でソースから MinGW でクロスビルドして `dist/cache/` に置きます（CMake と、BoringSSL 取得のためのネットワークが必要）。`NAMELIA_OFFICIAL_LLAMA=1` を付けると、公式リリースのバイナリを同梱します（画像の使い回しなし、アダプターは `--lora` で読み込み、Visual C++ ランタイムが必要）。
 
 公式の Windows ZIP と macOS プレビュー版は「設定 → アップデート」で新しいバージョンを確認できます。「アップデートして再起動」を選ぶと、同梱ファイルのうち内容が同じものは再利用されます。差分が適用できない場合は検証済みの完全版を取得します。Windows 版は ZIP 内の `Namelia-Windows-x64` フォルダをそのまま使ってください。パッケージ管理ツールから入れた版は、その配布元から更新してください。
 

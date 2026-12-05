@@ -2,9 +2,10 @@ Namelia bundles the following third-party software.
 
 == llama.cpp (llama folder) ==
 https://github.com/ggml-org/llama.cpp
-The macOS app's llama folder is built from the b12844 source with the patch in packaging/llama.cpp
-(image encodings kept between search questions) and includes llama-export-lora and llama-quantize,
-used once to merge Namelia's search adapter into the downloaded d1 weights.
+The llama folder of the macOS app and of the Windows zip is built from the b12844 source with the
+patch in packaging/llama.cpp (image encodings kept between search questions) and includes
+llama-export-lora and llama-quantize, used once to merge Namelia's search adapter into the
+downloaded d1 weights.
 
 MIT License
 
@@ -28,11 +29,18 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-== BoringSSL (macOS llama folder, HTTPS for model downloads) ==
+== BoringSSL (llama folder, HTTPS for model downloads) ==
 https://boringssl.googlesource.com/boringssl
-See LICENSE-BoringSSL.txt next to this file (Namelia.app/Contents/Resources).
+macOS: see LICENSE-BoringSSL.txt next to this file (Namelia.app/Contents/Resources).
+Windows: see llama/LICENSE-BoringSSL.txt.
 
-== LLVM OpenMP runtime (llama/libomp.dll) ==
+== mingw-w64 runtime, winpthreads and the GCC runtime (Windows executables) ==
+https://www.mingw-w64.org
+The Windows executables and the llama folder are built with mingw-w64 GCC, which links its runtime
+into them. See LICENSE-mingw-w64.txt and LICENSE-winpthreads.txt next to this file. libgcc and
+libstdc++ are used under the GCC Runtime Library Exception.
+
+== LLVM OpenMP runtime (llama/libomp.dll, Windows builds with the official llama.cpp release only) ==
 See llama/LICENSE-LLVM-OpenMP.
 
 == AI models ==

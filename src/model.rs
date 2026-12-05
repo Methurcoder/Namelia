@@ -168,7 +168,8 @@ fn hf_cache_dir() -> Option<PathBuf> {
         ("HF_HOME", &["hub"]),
         ("XDG_CACHE_HOME", &["huggingface", "hub"]),
     ];
-    for (var, sub) in vars {
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    for (var, sub) in vars.into_iter().chain([(home, &[".cache", "huggingface", "hub"][..])]) {
         if let Some(base) = std::env::var_os(var).filter(|v| !v.is_empty()) {
             return Some(sub.iter().fold(PathBuf::from(base), |p, s| p.join(s)));
         }
@@ -205,7 +206,8 @@ fn hf_cached_model(cache: &Path, spec: &ModelSpec) -> Option<(PathBuf, PathBuf)>
 /// extra matrix products on every question, about a quarter of a warm visual check on Apple GPUs; the
 /// merged weights answer within ~0.01 of it. Returns the merged weights and the projector to pass with
 /// them. None (load the adapter with --lora) until the base model is downloaded, for a local model of
-/// another quant, or when the tools are not bundled (official engine builds, the Windows zip).
+/// another quant, or when the tools are not next to the server (official engine builds, a GPU build the
+/// user picked on Windows).
 fn merged_decision_model(server: &Path, spec: &ModelSpec, adapter: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     use sha2::Digest;
     let (_, quant) = spec.hf.split_once(':')?;
@@ -228,7 +230,7 @@ fn merged_decision_model(server: &Path, spec: &ModelSpec, adapter: &Path) -> Opt
         return None;
     }
     // Named by content, so a new adapter or a new base download makes a new file. Hub files are links to
-    // blobs named by their own hash.
+    // blobs named by their own hash (on Windows without link rights, plain files: then name and size).
     let mut hash = sha2::Sha256::new();
     hash.update(std::fs::read(adapter).ok()?);
     hash.update(std::fs::canonicalize(&base).ok()?.file_name()?.to_string_lossy().as_bytes());
@@ -236,7 +238,18 @@ fn merged_decision_model(server: &Path, spec: &ModelSpec, adapter: &Path) -> Opt
     let tag: String = hash.finalize()[..6].iter().map(|b| format!("{b:02x}")).collect();
     let dir = support_dir().join("models");
     let out = dir.join(format!("d1-search-merged-{tag}-{quant}.gguf"));
+    // Merges of an earlier adapter or base are no longer used. Windows keeps a file a running server still
+    // has open, so this runs on every start, not only after a new merge.
+    let remove_old = || {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("d1-search-merged-") && entry.path() != out {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    };
     if out.is_file() {
+        remove_old();
         return Some((out, projector));
     }
     std::fs::create_dir_all(&dir).ok()?;
@@ -255,13 +268,7 @@ fn merged_decision_model(server: &Path, spec: &ModelSpec, adapter: &Path) -> Opt
         eprintln!("Could not merge the search adapter into {}; loading it separately", base.display());
         return None;
     }
-    // Merges of an earlier adapter or base are no longer used.
-    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("d1-search-merged-") && entry.path() != out {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
+    remove_old();
     Some((out, projector))
 }
 

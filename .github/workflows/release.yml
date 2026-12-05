@@ -9,10 +9,30 @@ env:
   LLAMA_TAG: b12844   # llama.cpp build with /v1/systemone
 
 jobs:
+  # llama.cpp for the Windows zip: the release source with packaging/llama.cpp patches, cross-built with
+  # MinGW exactly as scripts/package-windows.sh does locally.
+  windows-engine:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          brew install mingw-w64
+          scripts/build-engine-windows.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-engine
+          path: dist/cache/llama-${{ env.LLAMA_TAG }}-namelia-bin-win-cpu-x64.zip
+
   windows:
+    needs: windows-engine
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-engine
+          path: dist/engine
       - uses: dtolnay/rust-toolchain@stable
       - name: Test
         run: cargo test --release --features gui
@@ -28,11 +48,13 @@ jobs:
           Copy-Item packaging/models/namelia-450m-ocr-role-lora.gguf "$out/namelia-450m-ocr-role-lora.gguf"
           Copy-Item packaging/models/namelia-d1-ja-visual-lora.gguf "$out/namelia-d1-ja-visual-lora.gguf"
           Copy-Item packaging/models/LFM-OPEN-LICENSE.txt "$out/LFM-OPEN-LICENSE.txt"
-          $zip = "llama.zip"
-          Invoke-WebRequest "https://github.com/ggml-org/llama.cpp/releases/download/$env:LLAMA_TAG/llama-$env:LLAMA_TAG-bin-win-cpu-x64.zip" -OutFile $zip
-          Expand-Archive $zip -DestinationPath "$out/llama" -Force
-          Get-ChildItem "$out/llama/*.exe" | Where-Object { $_.Name -ne "llama-server.exe" } | Remove-Item
-          Get-ChildItem "$out/llama/llama-*-impl.dll" | Where-Object { $_.Name -ne "llama-server-impl.dll" } | Remove-Item
+          Expand-Archive "dist/engine/llama-$env:LLAMA_TAG-namelia-bin-win-cpu-x64.zip" -DestinationPath "$out/llama" -Force
+          $keep = @("llama-server.exe", "llama-export-lora.exe", "llama-quantize.exe")
+          Get-ChildItem "$out/llama/*.exe" | Where-Object { $keep -notcontains $_.Name } | Remove-Item
+          $keep = @("llama-server-impl.dll", "llama-quantize-impl.dll")
+          Get-ChildItem "$out/llama/llama-*-impl.dll" | Where-Object { $keep -notcontains $_.Name } | Remove-Item
+          Move-Item "$out/llama/LICENSE-BoringSSL" "$out/llama/LICENSE-BoringSSL.txt"
+          Copy-Item packaging/windows/LICENSE-mingw-w64.txt, packaging/windows/LICENSE-winpthreads.txt $out
           Copy-Item packaging/THIRD_PARTY_NOTICES.txt "$out/THIRD_PARTY_NOTICES.txt"
           Copy-Item packaging/README-Windows.txt "$out/README.txt"
           Copy-Item LICENSE "$out/LICENSE.txt"

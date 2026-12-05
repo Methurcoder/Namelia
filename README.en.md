@@ -18,9 +18,9 @@ Unzip `Namelia-macOS.zip` and move `Namelia.app` to Applications. Nothing else n
 ## Windows
 
 On Windows 10/11 (x64), extract `Namelia-Windows-x64.zip` and open `Namelia.exe`.
-If the Visual C++ runtime (x64) needed by the bundled inference engine is missing, Namelia asks on first launch whether to download it. If you agree, the [official Microsoft download](https://aka.ms/vc14/vc_redist.x64.exe) opens; run the installer once it has downloaded.
+The bundled inference engine runs without the Visual C++ runtime. In a build that bundles the official llama.cpp release (`NAMELIA_OFFICIAL_LLAMA=1`), if the runtime (x64) is missing, Namelia asks on first launch whether to download it. If you agree, the [official Microsoft download](https://aka.ms/vc14/vc_redist.x64.exe) opens; run the installer once it has downloaded.
 
-- A CPU build of llama.cpp is bundled. It runs on **RAM only**, without a GPU (about 2 GB while d1-2B is in use), so it works as-is on machines with 4 GB of VRAM. To use a GPU, set the absolute path of a CUDA / Vulkan `llama-server.exe` under Settings › Models and turn GPU on.
+- A CPU build of llama.cpp is bundled: the b12844 source with the patch in `packaging/llama.cpp` (image encodings reused during a search), built with MinGW, plus `llama-export-lora.exe` and `llama-quantize.exe`, which merge the search adapter into d1 once. It runs on **RAM only**, without a GPU (about 2 GB while d1-2B is in use), so it works as-is on machines with 4 GB of VRAM. To use a GPU, set the absolute path of a CUDA / Vulkan `llama-server.exe` under Settings › Models and turn GPU on.
 - OCR uses Windows.Media.Ocr and video frames Windows Media Foundation. With FFmpeg installed, Omni can also analyze video audio, and videos can be converted between formats.
 - On first launch, Namelia registers the Explorer right-click items 「Nameliaで名前を付ける…」 (name with Namelia) and 「Nameliaで元の名前に戻す」 (restore the original name) and `namelia://` (HKCU only; no administrator rights needed).
 - Ctrl + Alt + N opens search.
@@ -37,6 +37,8 @@ scripts/package-windows.sh                      # dist/Namelia-Windows-x64.zip
 scripts/package-macos.sh --preview              # dist/Namelia-macOS-Preview.zip
 scripts/update-distribution.sh 1.0.0            # fill the Homebrew cask / winget manifests from dist/
 ```
+
+`scripts/package-windows.sh` cross-builds llama.cpp from source with MinGW once, through `scripts/build-engine-windows.sh`, into `dist/cache/` (needs CMake, and the network to fetch BoringSSL). With `NAMELIA_OFFICIAL_LLAMA=1` it bundles the official release binaries instead (no image reuse; the adapter is loaded with `--lora`; needs the Visual C++ runtime).
 
 The official Windows ZIP and macOS preview include **Check for Updates** in Settings. Choosing the update and restart button reuses bundled files that are already up to date. Namelia verifies and downloads the full release when a delta cannot be applied. On Windows, keep the extracted `Namelia-Windows-x64` folder intact. For package manager installs, use the original package manager to update.
 

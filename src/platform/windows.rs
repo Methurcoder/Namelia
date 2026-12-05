@@ -386,13 +386,19 @@ pub fn open_text(path: &Path) {
 
 pub const VC_RUNTIME_DOWNLOAD: &str = "https://aka.ms/vc14/vc_redist.x64.exe";
 
-/// The MSVC-built llama.cpp in the Windows ZIP uses the x64 v14 runtime.
+/// The official MSVC-built llama.cpp uses the x64 v14 runtime. The source-built engine in the Windows ZIP
+/// (MinGW, runtime linked in) does not import it, so it never asks for the download.
 pub fn missing_bundled_vc_runtime(server: &Path) -> bool {
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     let Some(folder) = super::exe_dir().map(|dir| dir.join("llama")) else {
         return false;
     };
     if server != folder.join("llama-server.exe") || !server.is_file() {
+        return false;
+    }
+    let imports_vc_runtime = std::fs::read(server)
+        .is_ok_and(|exe| exe.windows(12).any(|name| name.eq_ignore_ascii_case(b"vcruntime140")));
+    if !imports_vc_runtime {
         return false;
     }
     let mut buffer = [0u16; 260];
